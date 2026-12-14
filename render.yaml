@@ -2,7 +2,7 @@
 # Database is external (Supabase); set DATABASE_URL to its Session pooler URL.
 services:
   - type: web
-    name: linkedin-post-scheduler
+    name: post-scheduler-sj
     runtime: node
     region: singapore
     plan: free

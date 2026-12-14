@@ -1,7 +1,7 @@
 # Render's free plan sleeps after 15 minutes without traffic, which would pause
 # the publishing worker. This pings the app every 10 minutes to keep it awake.
 # Set the repository variable APP_URL (Settings -> Secrets and variables ->
-# Actions -> Variables), e.g. https://linkedin-post-scheduler.onrender.com
+# Actions -> Variables), e.g. https://post-scheduler-sj.onrender.com
 name: Keep app awake
 
 on:
