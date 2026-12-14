@@ -43,6 +43,12 @@ const envSchema = z.object({
   RETRY_MAX_DELAY_MS: intFromEnv(3_600_000),
   // A post left in "processing" longer than this is treated as interrupted.
   PROCESSING_TIMEOUT_MS: intFromEnv(600_000),
+
+  // Optional. Turns on "Write with AI". Without it the button explains how to set it up.
+  ANTHROPIC_API_KEY: z
+    .string()
+    .optional()
+    .transform((v) => v?.trim() || undefined),
 });
 
 export type Config = z.infer<typeof envSchema>;

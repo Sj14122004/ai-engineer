@@ -32,3 +32,27 @@ export function detectMedia(data: Buffer): DetectedMedia | null {
 export function maxBytesFor(type: MediaType): number {
   return type === "image" ? MAX_IMAGE_BYTES : MAX_VIDEO_BYTES;
 }
+
+export const MAX_PHOTOS = 20;
+export const MAX_TOTAL_BYTES = 50 * 1024 * 1024; // all files of one post together
+
+/**
+ * LinkedIn allows either one video, or 1-20 photos, per post (no mixing).
+ * Returns an error message, or null when the set is fine.
+ */
+export function checkMediaSet(items: { mediaType: MediaType; size: number }[]): string | null {
+  if (items.length === 0) return null;
+  const videos = items.filter((i) => i.mediaType === "video").length;
+  if (videos > 0 && items.length > 1) {
+    return "A post can have one video, or up to 20 photos, but not both.";
+  }
+  if (items.length > MAX_PHOTOS) return `A post can have at most ${MAX_PHOTOS} photos.`;
+  for (const i of items) {
+    if (i.size > maxBytesFor(i.mediaType)) {
+      return "File is too large. Photos can be up to 8 MB and videos up to 50 MB.";
+    }
+  }
+  const total = items.reduce((sum, i) => sum + i.size, 0);
+  if (total > MAX_TOTAL_BYTES) return "All files together can be at most 50 MB.";
+  return null;
+}

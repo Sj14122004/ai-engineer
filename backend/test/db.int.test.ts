@@ -4,8 +4,10 @@
  */
 import "dotenv/config";
 import request from "supertest";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { AiError } from "../src/ai/writer";
 import { createApp } from "../src/app";
+import { LinkedInApiError } from "../src/linkedin/errors";
 import { createPool } from "../src/db/pool";
 import { migrate } from "../src/db/migrate";
 import { LinkedInOAuth } from "../src/linkedin/oauth";
@@ -216,11 +218,12 @@ describe.skipIf(!url)("database integration", () => {
         .field("scheduledAt", inOneHour())
         .attach("media", PNG, "chart.png");
       expect(res.status).toBe(201);
-      expect(res.body.post.media).toEqual({ mediaType: "image", mimeType: "image/png", fileName: "chart.png", sizeBytes: PNG.length });
+      expect(res.body.post.media).toEqual([{ mediaType: "image", mimeType: "image/png", fileName: "chart.png", sizeBytes: PNG.length }]);
 
       const media = new MediaRepository(pool);
       const stored = await media.findForPublish(res.body.post.id);
-      expect(stored!.data!.equals(PNG)).toBe(true);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]!.data!.equals(PNG)).toBe(true);
     });
 
     it("accepts an MP4 video", async () => {
@@ -231,7 +234,47 @@ describe.skipIf(!url)("database integration", () => {
         .field("scheduledAt", inOneHour())
         .attach("media", MP4, "demo.mp4");
       expect(res.status).toBe(201);
-      expect(res.body.post.media.mediaType).toBe("video");
+      expect(res.body.post.media[0].mediaType).toBe("video");
+    });
+
+    it("stores several photos in order", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "Three charts")
+        .field("scheduledAt", inOneHour())
+        .attach("media", PNG, "a.png")
+        .attach("media", PNG, "b.png")
+        .attach("media", PNG, "c.png");
+      expect(res.status).toBe(201);
+      expect(res.body.post.media.map((m: any) => m.fileName)).toEqual(["a.png", "b.png", "c.png"]);
+      const stored = await new MediaRepository(pool).findForPublish(res.body.post.id);
+      expect(stored.map((m) => m.position)).toEqual([0, 1, 2]);
+    });
+
+    it("rejects a video mixed with photos", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "Mixed")
+        .field("scheduledAt", inOneHour())
+        .attach("media", PNG, "a.png")
+        .attach("media", MP4, "b.mp4");
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("invalid_media_set");
+      expect((await posts.list()).length).toBe(0);
+    });
+
+    it("rejects more than 20 photos", async () => {
+      let req = request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "Too many")
+        .field("scheduledAt", inOneHour());
+      for (let i = 0; i < 21; i++) req = req.attach("media", PNG, `p${i}.png`);
+      const res = await req;
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("too_many_files");
     });
 
     it("rejects unsupported files, even if renamed", async () => {
@@ -338,8 +381,9 @@ describe.skipIf(!url)("database integration", () => {
       expect(rows[0].n).toBe(0);
     });
 
-    it("won't delete a post that isn't failed", async () => {
+    it("won't delete a post that is being published", async () => {
       const post = await insertDuePost("d2");
+      await posts.claimNextDue();
       expect((await request(app).delete(`/api/posts/${post.id}`)).status).toBe(409);
       expect(await posts.findById(post.id)).not.toBeNull();
       expect((await request(app).delete(`/api/posts/99999`)).status).toBe(404);
@@ -357,6 +401,172 @@ describe.skipIf(!url)("database integration", () => {
 
     it("requires the failed filter to clear", async () => {
       expect((await request(app).delete(`/api/posts`)).status).toBe(400);
+    });
+  });
+
+  describe("editing, cancelling and deleting scheduled posts", () => {
+    const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(50, 1)]);
+    const inTwoHours = () => new Date(Date.now() + 7_200_000).toISOString();
+
+    async function schedule(withPhoto = false) {
+      let req = request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "Original text")
+        .field("scheduledAt", inOneHour());
+      if (withPhoto) req = req.attach("media", PNG, "old.png");
+      return (await req).body.post;
+    }
+
+    it("edits the text and time, keeping the photo", async () => {
+      const post = await schedule(true);
+      const when = inTwoHours();
+      const res = await request(app)
+        .patch(`/api/posts/${post.id}`)
+        .field("content", "New text")
+        .field("scheduledAt", when);
+      expect(res.status).toBe(200);
+      expect(res.body.post.content).toBe("New text");
+      expect(new Date(res.body.post.scheduledAt).toISOString()).toBe(when);
+      expect(new Date(res.body.post.nextAttemptAt).toISOString()).toBe(when);
+      expect(res.body.post.media).toHaveLength(1);
+    });
+
+    it("replaces or removes the photos", async () => {
+      const post = await schedule(true);
+      const replaced = await request(app)
+        .patch(`/api/posts/${post.id}`)
+        .field("content", "x")
+        .field("scheduledAt", inTwoHours())
+        .attach("media", PNG, "new1.png")
+        .attach("media", PNG, "new2.png");
+      expect(replaced.body.post.media.map((m: any) => m.fileName)).toEqual(["new1.png", "new2.png"]);
+
+      const removed = await request(app)
+        .patch(`/api/posts/${post.id}`)
+        .field("content", "x")
+        .field("scheduledAt", inTwoHours())
+        .field("removeMedia", "true");
+      expect(removed.body.post.media).toEqual([]);
+    });
+
+    it("cancels a scheduled post so the worker skips it, and can reschedule it", async () => {
+      const post = await insertDuePost("c1");
+      const res = await request(app).post(`/api/posts/${post.id}/cancel`);
+      expect(res.status).toBe(200);
+      expect(res.body.post.status).toBe("cancelled");
+      expect(await posts.claimNextDue()).toBeNull();
+      expect((await request(app).post(`/api/posts/${post.id}/cancel`)).status).toBe(409);
+
+      const again = await request(app)
+        .patch(`/api/posts/${post.id}`)
+        .field("content", "Back on")
+        .field("scheduledAt", inOneHour());
+      expect(again.body.post.status).toBe("scheduled");
+    });
+
+    it("won't edit a post the worker is publishing", async () => {
+      const post = await insertDuePost("c2");
+      await posts.claimNextDue();
+      const res = await request(app)
+        .patch(`/api/posts/${post.id}`)
+        .field("content", "Too late")
+        .field("scheduledAt", inOneHour());
+      expect(res.status).toBe(409);
+      expect((await posts.findById(post.id))!.content).toBe("post c2");
+    });
+
+    it("validates edits like new posts", async () => {
+      const post = await schedule();
+      const past = await request(app)
+        .patch(`/api/posts/${post.id}`)
+        .field("content", "x")
+        .field("scheduledAt", new Date(Date.now() - 3_600_000).toISOString());
+      expect(past.status).toBe(400);
+      expect((await request(app).patch(`/api/posts/99999`).field("content", "x").field("scheduledAt", inOneHour())).status).toBe(404);
+    });
+
+    it("deletes scheduled and cancelled posts", async () => {
+      const a = await schedule();
+      const b = await insertDuePost("c3");
+      await posts.cancel(b.id);
+      expect((await request(app).delete(`/api/posts/${a.id}`)).status).toBe(204);
+      expect((await request(app).delete(`/api/posts/${b.id}`)).status).toBe(204);
+      expect(await posts.list()).toEqual([]);
+    });
+  });
+
+  describe("post stats and AI writing", () => {
+    const getPostStats = vi.fn();
+    const suggest = vi.fn();
+    const fullApp = createApp({
+      accounts,
+      posts,
+      oauthStates,
+      oauth,
+      cipher,
+      logger: silentLogger,
+      maxAttempts: 5,
+      linkedin: { getPostStats },
+      writer: { suggest },
+    });
+
+    async function publishedPost() {
+      const post = await insertDuePost("s1");
+      await posts.claimNextDue();
+      await posts.markPublished(post.id, "urn:li:share:77");
+      return post;
+    }
+
+    it("returns likes, comments and shares", async () => {
+      const post = await publishedPost();
+      getPostStats.mockResolvedValueOnce({ reactions: 3, reactionsByType: { LIKE: 3 }, comments: 1, reshares: 0 });
+      const res = await request(fullApp).get(`/api/posts/${post.id}/stats`);
+      expect(res.body).toEqual({
+        available: true,
+        stats: { reactions: 3, reactionsByType: { LIKE: 3 }, comments: 1, reshares: 0 },
+        url: "https://www.linkedin.com/feed/update/urn:li:share:77/",
+      });
+      expect(getPostStats).toHaveBeenCalledWith({ accessToken: "tok", postUrn: "urn:li:share:77" });
+    });
+
+    it("explains when LinkedIn doesn't allow reading stats", async () => {
+      const post = await publishedPost();
+      getPostStats.mockRejectedValueOnce(new LinkedInApiError("no", "permanent", 403));
+      const res = await request(fullApp).get(`/api/posts/${post.id}/stats`);
+      expect(res.status).toBe(200);
+      expect(res.body.available).toBe(false);
+      expect(res.body.reason).toContain("Open the post on LinkedIn");
+    });
+
+    it("only has stats for published posts", async () => {
+      const post = await insertDuePost("s2");
+      expect((await request(fullApp).get(`/api/posts/${post.id}/stats`)).status).toBe(409);
+    });
+
+    it("says when AI writing has no API key", async () => {
+      expect((await request(app).get("/api/ai/status")).body).toEqual({ configured: false });
+      const res = await request(app).post("/api/ai/assist").send({ action: "shorten", text: "hello" });
+      expect(res.status).toBe(503);
+      expect(res.body.error.code).toBe("ai_not_configured");
+      expect(res.body.error.message).toContain("ANTHROPIC_API_KEY");
+    });
+
+    it("returns AI suggestions when set up", async () => {
+      expect((await request(fullApp).get("/api/ai/status")).body).toEqual({ configured: true });
+      suggest.mockResolvedValueOnce(["Shorter post"]);
+      const res = await request(fullApp).post("/api/ai/assist").send({ action: "shorten", text: "A long post" });
+      expect(res.body).toEqual({ suggestions: ["Shorter post"] });
+      expect(suggest).toHaveBeenCalledWith("shorten", "A long post");
+    });
+
+    it("validates AI requests and passes AI errors on clearly", async () => {
+      expect((await request(fullApp).post("/api/ai/assist").send({ action: "nope", text: "x" })).status).toBe(400);
+      expect((await request(fullApp).post("/api/ai/assist").send({ action: "hooks", text: "  " })).status).toBe(400);
+      suggest.mockRejectedValueOnce(new AiError("The AI is busy right now. Try again in a minute.", 429, "ai_rate_limited"));
+      const res = await request(fullApp).post("/api/ai/assist").send({ action: "hooks", text: "x" });
+      expect(res.status).toBe(429);
+      expect(res.body.error.message).toContain("busy");
     });
   });
 

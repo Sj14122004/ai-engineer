@@ -75,12 +75,9 @@ export class PostPublisher {
 
     // Step 1: photo/video. Nothing is visible on LinkedIn yet, so any upload
     // problem is safe to retry (worst case: an unused upload on LinkedIn).
-    let mediaUrn: string | undefined;
-    let hasMedia = false;
+    let mediaUrns: string[];
     try {
-      const prepared = await this.prepareMedia(post.id, accessToken, account.memberId, log);
-      mediaUrn = prepared?.urn;
-      hasMedia = prepared !== null;
+      mediaUrns = await this.prepareMedia(post.id, accessToken, account.memberId, log);
     } catch (err) {
       const apiErr = toApiError(err);
       const safe = apiErr.kind === "ambiguous"
@@ -95,7 +92,7 @@ export class PostPublisher {
         accessToken,
         memberId: account.memberId,
         text: post.content,
-        mediaUrn,
+        mediaUrns,
       });
       await posts.markPublished(post.id, postUrn);
       await posts.recordAttempt({
@@ -105,7 +102,7 @@ export class PostPublisher {
         outcome: "published",
         httpStatus: 201,
       });
-      if (hasMedia) await this.deps.media.clearData(post.id);
+      if (mediaUrns.length > 0) await this.deps.media.clearData(post.id);
       if (!postUrn) log.warn("LinkedIn confirmed the post but did not return its id");
       log.info({ postUrn }, "Post published");
     } catch (err) {
@@ -113,39 +110,48 @@ export class PostPublisher {
     }
   }
 
-  /** Uploads the post's file once and waits until LinkedIn can use it. Null if the post has none. */
-  private async prepareMedia(
-    postId: number,
-    accessToken: string,
-    memberId: string,
-    log: Logger,
-  ): Promise<{ urn: string } | null> {
+  /**
+   * Uploads each of the post's files once (a retry reuses what was already
+   * uploaded) and waits until LinkedIn can use them. Empty if the post has none.
+   */
+  private async prepareMedia(postId: number, accessToken: string, memberId: string, log: Logger): Promise<string[]> {
     const { media, linkedin } = this.deps;
-    const file = await media.findForPublish(postId);
-    if (!file) return null;
-    const label = file.mediaType === "image" ? "photo" : "video";
-
-    let urn = file.linkedinAssetUrn;
-    if (!urn) {
-      if (!file.data) {
-        throw new LinkedInApiError(`The ${label} file is missing. Schedule the post again.`, "permanent");
+    const files = await media.findForPublish(postId);
+    const labelOf = (i: number) =>
+      files.length > 1 ? `photo ${i + 1}` : files[i]!.mediaType === "image" ? "photo" : "video";
+    const urns: string[] = [];
+    for (const [i, file] of files.entries()) {
+      const label = labelOf(i);
+      let urn = file.linkedinAssetUrn;
+      if (!urn) {
+        if (!file.data) {
+          throw new LinkedInApiError(`The ${label} file is missing. Schedule the post again.`, "permanent");
+        }
+        urn =
+          file.mediaType === "image"
+            ? await linkedin.uploadImage({ accessToken, memberId, data: file.data })
+            : await linkedin.uploadVideo({ accessToken, memberId, data: file.data });
+        await media.saveAssetUrn(postId, file.position, urn);
+        log.info({ urn, bytes: file.data.length }, `Uploaded ${label} to LinkedIn`);
+      } else {
+        log.info({ urn }, `Reusing ${label} already uploaded to LinkedIn`);
       }
-      urn =
-        file.mediaType === "image"
-          ? await linkedin.uploadImage({ accessToken, memberId, data: file.data })
-          : await linkedin.uploadVideo({ accessToken, memberId, data: file.data });
-      await media.saveAssetUrn(postId, urn);
-      log.info({ urn, bytes: file.data.length }, `Uploaded ${label} to LinkedIn`);
-    } else {
-      log.info({ urn }, `Reusing ${label} already uploaded to LinkedIn`);
+      urns.push(urn);
     }
 
+    for (const [i, urn] of urns.entries()) {
+      await this.waitUntilAvailable(accessToken, urn, files[i]!.mediaType, labelOf(i));
+    }
+    return urns;
+  }
+
+  private async waitUntilAvailable(accessToken: string, urn: string, type: "image" | "video", label: string): Promise<void> {
     const waits = this.deps.mediaWaitMs ?? { image: 30_000, video: 90_000 };
-    const deadline = this.now().getTime() + waits[file.mediaType];
+    const deadline = this.now().getTime() + waits[type];
     const pollMs = this.deps.mediaPollMs ?? 3_000;
     for (;;) {
-      const status = await linkedin.getMediaStatus({ accessToken, urn });
-      if (status === "AVAILABLE") return { urn };
+      const status = await this.deps.linkedin.getMediaStatus({ accessToken, urn });
+      if (status === "AVAILABLE") return;
       if (status === "FAILED") {
         throw new LinkedInApiError(`LinkedIn could not process the ${label}. Try a different file.`, "permanent");
       }

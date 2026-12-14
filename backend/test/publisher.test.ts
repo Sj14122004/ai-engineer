@@ -11,7 +11,7 @@ function setup(
   opts: {
     createPost?: () => Promise<{ postUrn: string | null }>;
     account?: any;
-    media?: MediaForPublish | null;
+    media?: MediaForPublish[];
     uploadImage?: () => Promise<string>;
     mediaStatuses?: MediaStatus[];
   } = {},
@@ -23,9 +23,10 @@ function setup(
     uploadImage: vi.fn(opts.uploadImage ?? (async () => "urn:li:image:new")),
     uploadVideo: vi.fn(async () => "urn:li:video:new"),
     getMediaStatus: vi.fn(async (): Promise<MediaStatus> => (statuses.length > 1 ? statuses.shift()! : statuses[0])),
+    getPostStats: vi.fn(),
   };
   const media = {
-    findForPublish: vi.fn(async () => opts.media ?? null),
+    findForPublish: vi.fn(async () => opts.media ?? []),
     saveAssetUrn: vi.fn(async () => {}),
     clearData: vi.fn(async () => {}),
   };
@@ -52,6 +53,7 @@ function setup(
 }
 
 const photo = (overrides: Partial<MediaForPublish> = {}): MediaForPublish => ({
+  position: 0,
   mediaType: "image",
   mimeType: "image/png",
   fileName: "chart.png",
@@ -69,6 +71,7 @@ describe("PostPublisher", () => {
       accessToken: "plain-token",
       memberId: "abc123",
       text: "Hello LinkedIn",
+      mediaUrns: [],
     });
     expect(posts.markPublished).toHaveBeenCalledWith(1, "urn:li:share:1");
     expect(posts.recordAttempt).toHaveBeenCalledWith(expect.objectContaining({ outcome: "published", attemptNumber: 1 }));
@@ -180,7 +183,7 @@ describe("PostPublisher", () => {
   });
 
     it("uploads the photo, attaches it, then frees the stored file", async () => {
-      const { publisher, posts, linkedin, media } = setup({ media: photo() });
+      const { publisher, posts, linkedin, media } = setup({ media: [photo()] });
       await publisher.process(makePost());
 
       expect(linkedin.uploadImage).toHaveBeenCalledWith({
@@ -188,31 +191,54 @@ describe("PostPublisher", () => {
         memberId: "abc123",
         data: Buffer.from("png-bytes"),
       });
-      expect(media.saveAssetUrn).toHaveBeenCalledWith(1, "urn:li:image:new");
-      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrn: "urn:li:image:new" }));
+      expect(media.saveAssetUrn).toHaveBeenCalledWith(1, 0, "urn:li:image:new");
+      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrns: ["urn:li:image:new"] }));
       expect(posts.markPublished).toHaveBeenCalledWith(1, "urn:li:share:1");
       expect(media.clearData).toHaveBeenCalledWith(1);
     });
 
+    it("uploads every photo of a multi-photo post, in order", async () => {
+      let n = 0;
+      const { publisher, linkedin, media } = setup({
+        media: [photo(), photo({ position: 1 }), photo({ position: 2, linkedinAssetUrn: "urn:li:image:kept", data: null })],
+        uploadImage: async () => `urn:li:image:${++n}`,
+      });
+      await publisher.process(makePost());
+      expect(linkedin.uploadImage).toHaveBeenCalledTimes(2);
+      expect(media.saveAssetUrn).toHaveBeenCalledWith(1, 1, "urn:li:image:2");
+      expect(linkedin.createPost).toHaveBeenCalledWith(
+        expect.objectContaining({ mediaUrns: ["urn:li:image:1", "urn:li:image:2", "urn:li:image:kept"] }),
+      );
+    });
+
+    it("names the photo that LinkedIn couldn't process", async () => {
+      const { publisher, posts } = setup({
+        media: [photo(), photo({ position: 1 })],
+        mediaStatuses: ["AVAILABLE", "FAILED"],
+      });
+      await publisher.process(makePost());
+      expect(posts.markFailed).toHaveBeenCalledWith(1, expect.stringContaining("photo 2"));
+    });
+
     it("uploads videos with the video API", async () => {
       const { publisher, linkedin } = setup({
-        media: photo({ mediaType: "video", mimeType: "video/mp4", fileName: "demo.mp4" }),
+        media: [photo({ mediaType: "video", mimeType: "video/mp4", fileName: "demo.mp4" })],
       });
       await publisher.process(makePost());
       expect(linkedin.uploadVideo).toHaveBeenCalled();
       expect(linkedin.uploadImage).not.toHaveBeenCalled();
-      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrn: "urn:li:video:new" }));
+      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrns: ["urn:li:video:new"] }));
     });
 
     it("reuses an earlier upload on retry instead of uploading again", async () => {
-      const { publisher, linkedin } = setup({ media: photo({ data: null, linkedinAssetUrn: "urn:li:image:old" }) });
+      const { publisher, linkedin } = setup({ media: [photo({ data: null, linkedinAssetUrn: "urn:li:image:old" })] });
       await publisher.process(makePost({ attempts: 2 }));
       expect(linkedin.uploadImage).not.toHaveBeenCalled();
-      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrn: "urn:li:image:old" }));
+      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrns: ["urn:li:image:old"] }));
     });
 
     it("waits while LinkedIn processes the upload", async () => {
-      const { publisher, linkedin } = setup({ media: photo(), mediaStatuses: ["PROCESSING", "PROCESSING", "AVAILABLE"] });
+      const { publisher, linkedin } = setup({ media: [photo()], mediaStatuses: ["PROCESSING", "PROCESSING", "AVAILABLE"] });
       await publisher.process(makePost());
       expect(linkedin.getMediaStatus).toHaveBeenCalledTimes(3);
       expect(linkedin.createPost).toHaveBeenCalled();
@@ -220,7 +246,7 @@ describe("PostPublisher", () => {
 
     it("retries later if processing takes too long, without posting", async () => {
       const { publisher, posts, linkedin } = setup({
-        media: photo({ mediaType: "video", mimeType: "video/mp4" }),
+        media: [photo({ mediaType: "video", mimeType: "video/mp4" })],
         mediaStatuses: ["PROCESSING"],
       });
       await publisher.process(makePost());
@@ -229,7 +255,7 @@ describe("PostPublisher", () => {
     });
 
     it("fails if LinkedIn can't process the file", async () => {
-      const { publisher, posts, linkedin } = setup({ media: photo(), mediaStatuses: ["FAILED"] });
+      const { publisher, posts, linkedin } = setup({ media: [photo()], mediaStatuses: ["FAILED"] });
       await publisher.process(makePost());
       expect(linkedin.createPost).not.toHaveBeenCalled();
       expect(posts.markFailed).toHaveBeenCalledWith(1, expect.stringContaining("could not process the photo"));
@@ -237,7 +263,7 @@ describe("PostPublisher", () => {
 
     it("retries a timed-out upload: no post exists yet, so it can't duplicate", async () => {
       const { publisher, posts, linkedin } = setup({
-        media: photo(),
+        media: [photo()],
         uploadImage: async () => {
           throw new LinkedInApiError("Upload photo: Timed out", "ambiguous");
         },

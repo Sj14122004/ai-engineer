@@ -1,7 +1,7 @@
 import type { MediaType } from "../media/mediaFile";
-import type { Queryable } from "./types";
+import { withTransaction, type Queryable, type TxPool } from "./types";
 
-export const POST_STATUSES = ["scheduled", "processing", "published", "failed"] as const;
+export const POST_STATUSES = ["scheduled", "processing", "published", "failed", "cancelled"] as const;
 export type PostStatus = (typeof POST_STATUSES)[number];
 
 /** Details of an attached photo/video (never the file itself). */
@@ -30,8 +30,8 @@ export interface Post {
   outcomeUnknown: boolean;
   createdAt: Date;
   updatedAt: Date;
-  /** Filled by create/list/findById. The worker reads the file through MediaRepository. */
-  media?: MediaInfo | null;
+  /** Filled by create/list/findById, in display order. The worker reads the files through MediaRepository. */
+  media?: MediaInfo[];
 }
 
 export interface PostAttempt {
@@ -61,19 +61,26 @@ function toPost(row: any): Post {
     outcomeUnknown: row.outcome_unknown === true,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    media: row.m_media_type
-      ? {
-          mediaType: row.m_media_type,
-          mimeType: row.m_mime_type,
-          fileName: row.m_file_name,
-          sizeBytes: row.m_size_bytes,
-        }
-      : null,
+    media: Array.isArray(row.media) ? row.media : [],
   };
 }
 
-const MEDIA_COLUMNS = `m.media_type AS m_media_type, m.mime_type AS m_mime_type,
-  m.file_name AS m_file_name, m.size_bytes AS m_size_bytes`;
+/** Adds a `media` JSON array (details only, never the file bytes) to a query over `p`. */
+const WITH_MEDIA = `LEFT JOIN LATERAL (
+  SELECT json_agg(json_build_object(
+           'mediaType', pm.media_type, 'mimeType', pm.mime_type,
+           'fileName', pm.file_name, 'sizeBytes', pm.size_bytes) ORDER BY pm.position) AS media
+    FROM post_media pm WHERE pm.post_id = p.id) mm ON true`;
+
+async function insertMedia(db: Queryable, postId: number, media: NewMedia[]): Promise<void> {
+  for (const [position, m] of media.entries()) {
+    await db.query(
+      `INSERT INTO post_media (post_id, position, media_type, mime_type, file_name, size_bytes, data)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [postId, position, m.mediaType, m.mimeType, m.fileName, m.data.length, m.data],
+    );
+  }
+}
 
 export interface NewMedia {
   mediaType: MediaType;
@@ -98,11 +105,11 @@ export interface PostStateStore {
 }
 
 export class PostRepository implements PostStateStore {
-  constructor(private readonly db: Queryable) {}
+  constructor(private readonly db: TxPool) {}
 
   /**
-   * Inserts the post unless one with the same idempotency key exists.
-   * `created: false` means the existing post was returned instead.
+   * Inserts the post (and its files) unless one with the same idempotency key
+   * exists. `created: false` means the existing post was returned instead.
    */
   async create(input: {
     accountId: number;
@@ -110,52 +117,72 @@ export class PostRepository implements PostStateStore {
     scheduledAt: Date;
     idempotencyKey: string;
     maxAttempts: number;
-    media?: NewMedia | null;
+    media?: NewMedia[];
   }): Promise<{ post: Post; created: boolean }> {
-    const m = input.media ?? null;
-    // One statement, so a post is never saved without its file (or the reverse).
-    const inserted = await this.db.query(
-      `WITH p AS (
-         INSERT INTO scheduled_posts
+    // One transaction, so a post is never saved without its files (or the reverse).
+    const newId = await withTransaction(this.db, async (db) => {
+      const { rows } = await db.query(
+        `INSERT INTO scheduled_posts
            (account_id, content, scheduled_at, idempotency_key, max_attempts, next_attempt_at)
          VALUES ($1, $2, $3, $4, $5, $3)
          ON CONFLICT (idempotency_key) DO NOTHING
-         RETURNING *
-       ), m AS (
-         INSERT INTO post_media (post_id, media_type, mime_type, file_name, size_bytes, data)
-         SELECT p.id, $6::text, $7::text, $8::text, $9::integer, $10::bytea FROM p
-          WHERE $6::text IS NOT NULL
-         RETURNING *
-       )
-       SELECT p.*, ${MEDIA_COLUMNS} FROM p LEFT JOIN m ON m.post_id = p.id`,
-      [
-        input.accountId,
-        input.content,
-        input.scheduledAt,
-        input.idempotencyKey,
-        input.maxAttempts,
-        m?.mediaType ?? null,
-        m?.mimeType ?? null,
-        m?.fileName ?? null,
-        m?.data.length ?? null,
-        m?.data ?? null,
-      ],
-    );
-    if (inserted.rows[0]) return { post: toPost(inserted.rows[0]), created: true };
+         RETURNING id`,
+        [input.accountId, input.content, input.scheduledAt, input.idempotencyKey, input.maxAttempts],
+      );
+      if (!rows[0]) return null;
+      const id = Number(rows[0].id);
+      await insertMedia(db, id, input.media ?? []);
+      return id;
+    });
+    if (newId !== null) return { post: (await this.findById(newId))!, created: true };
 
     const existing = await this.db.query(
-      `SELECT p.*, ${MEDIA_COLUMNS}
-         FROM scheduled_posts p LEFT JOIN post_media m ON m.post_id = p.id
-        WHERE p.idempotency_key = $1`,
+      `SELECT p.*, mm.media FROM scheduled_posts p ${WITH_MEDIA} WHERE p.idempotency_key = $1`,
       [input.idempotencyKey],
     );
     return { post: toPost(existing.rows[0]), created: false };
   }
 
+  /**
+   * Edits a scheduled (or cancelled) post. A cancelled post goes back in the
+   * queue. `media`: undefined keeps the files, an array replaces them ([] removes them).
+   * Null when the post isn't editable any more (e.g. the worker just picked it up).
+   */
+  async update(
+    id: number,
+    input: { content: string; scheduledAt: Date; maxAttempts: number; media?: NewMedia[] },
+  ): Promise<Post | null> {
+    const ok = await withTransaction(this.db, async (db) => {
+      const res = await db.query(
+        `UPDATE scheduled_posts
+            SET content = $2, scheduled_at = $3, next_attempt_at = $3, status = 'scheduled',
+                max_attempts = attempts + $4, last_error = NULL, locked_at = NULL, updated_at = now()
+          WHERE id = $1 AND status IN ('scheduled', 'cancelled')`,
+        [id, input.content, input.scheduledAt, input.maxAttempts],
+      );
+      if (res.rowCount !== 1) return false;
+      if (input.media) {
+        await db.query(`DELETE FROM post_media WHERE post_id = $1`, [id]);
+        await insertMedia(db, id, input.media);
+      }
+      return true;
+    });
+    return ok ? this.findById(id) : null;
+  }
+
+  /** Stops a scheduled post from being published. It stays in the list and can be rescheduled. */
+  async cancel(id: number): Promise<Post | null> {
+    const res = await this.db.query(
+      `UPDATE scheduled_posts SET status = 'cancelled', locked_at = NULL, updated_at = now()
+        WHERE id = $1 AND status = 'scheduled'`,
+      [id],
+    );
+    return res.rowCount === 1 ? this.findById(id) : null;
+  }
+
   async list(): Promise<Post[]> {
     const { rows } = await this.db.query(
-      `SELECT p.*, ${MEDIA_COLUMNS}
-         FROM scheduled_posts p LEFT JOIN post_media m ON m.post_id = p.id
+      `SELECT p.*, mm.media FROM scheduled_posts p ${WITH_MEDIA}
         ORDER BY p.scheduled_at DESC, p.id DESC LIMIT 200`,
     );
     return rows.map(toPost);
@@ -163,9 +190,7 @@ export class PostRepository implements PostStateStore {
 
   async findById(id: number): Promise<Post | null> {
     const { rows } = await this.db.query(
-      `SELECT p.*, ${MEDIA_COLUMNS}
-         FROM scheduled_posts p LEFT JOIN post_media m ON m.post_id = p.id
-        WHERE p.id = $1`,
+      `SELECT p.*, mm.media FROM scheduled_posts p ${WITH_MEDIA} WHERE p.id = $1`,
       [id],
     );
     return rows[0] ? toPost(rows[0]) : null;
@@ -239,9 +264,15 @@ export class PostRepository implements PostStateStore {
     return res.rowCount === 1;
   }
 
-  /** Deletes one failed post (its file and attempt history go with it). */
-  async deleteFailed(id: number): Promise<boolean> {
-    const res = await this.db.query(`DELETE FROM scheduled_posts WHERE id = $1 AND status = 'failed'`, [id]);
+  /**
+   * Deletes a scheduled, cancelled or failed post (its files and attempt
+   * history go with it). Never one being published or already published.
+   */
+  async deletePost(id: number): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM scheduled_posts WHERE id = $1 AND status IN ('scheduled', 'cancelled', 'failed')`,
+      [id],
+    );
     return res.rowCount === 1;
   }
 
@@ -265,10 +296,10 @@ export class PostRepository implements PostStateStore {
           WHERE id = $1 AND status = 'failed' AND linkedin_post_urn IS NULL
           RETURNING *
        )
-       SELECT u.*, ${MEDIA_COLUMNS} FROM u LEFT JOIN post_media m ON m.post_id = u.id`,
+       SELECT id FROM u`,
       [id, extraAttempts],
     );
-    return rows[0] ? toPost(rows[0]) : null;
+    return rows[0] ? this.findById(id) : null;
   }
 
   async recordAttempt(input: {

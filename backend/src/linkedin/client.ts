@@ -7,13 +7,30 @@ import {
 
 export type MediaStatus = "AVAILABLE" | "PROCESSING" | "FAILED" | "WAITING_UPLOAD";
 
+/** Likes, comments and reshares of a published post. */
+export interface PostStats {
+  reactions: number;
+  /** Count per reaction type, e.g. { LIKE: 3, PRAISE: 1 }. */
+  reactionsByType: Record<string, number>;
+  comments: number;
+  reshares: number | null;
+}
+
+/** The post body's `content` field: one photo/video, or several photos. */
+export function postContent(mediaUrns: string[] | undefined): Record<string, unknown> {
+  if (!mediaUrns || mediaUrns.length === 0) return {};
+  if (mediaUrns.length === 1) return { content: { media: { id: mediaUrns[0] } } };
+  return { content: { multiImage: { images: mediaUrns.map((id) => ({ id })) } } };
+}
+
 export interface LinkedInPublisher {
   /** Creates a public post. Resolves with LinkedIn's post URN; throws LinkedInApiError. */
   createPost(input: {
     accessToken: string;
     memberId: string;
     text: string;
-    mediaUrn?: string;
+    /** One photo/video, or 2-20 photos. */
+    mediaUrns?: string[];
   }): Promise<{ postUrn: string | null }>;
 
   /** Uploads a photo and returns its urn:li:image:… id. */
@@ -24,6 +41,9 @@ export interface LinkedInPublisher {
 
   /** Whether LinkedIn has finished processing an uploaded photo or video. */
   getMediaStatus(input: { accessToken: string; urn: string }): Promise<MediaStatus>;
+
+  /** Reactions/comments/reshares. LinkedIn only allows this with the r_member_social permission. */
+  getPostStats(input: { accessToken: string; postUrn: string }): Promise<PostStats>;
 }
 
 export type FetchFn = typeof fetch;
@@ -85,7 +105,7 @@ export class HttpLinkedInClient implements LinkedInPublisher {
     );
   }
 
-  async createPost(input: { accessToken: string; memberId: string; text: string; mediaUrn?: string }) {
+  async createPost(input: { accessToken: string; memberId: string; text: string; mediaUrns?: string[] }) {
     const res = await this.send(
       "Create post",
       `${API}/posts`,
@@ -101,7 +121,7 @@ export class HttpLinkedInClient implements LinkedInPublisher {
             targetEntities: [],
             thirdPartyDistributionChannels: [],
           },
-          ...(input.mediaUrn ? { content: { media: { id: input.mediaUrn } } } : {}),
+          ...postContent(input.mediaUrns),
           lifecycleState: "PUBLISHED",
           isReshareDisabledByAuthor: false,
         }),
@@ -217,5 +237,29 @@ export class HttpLinkedInClient implements LinkedInPublisher {
     if (status === "PROCESSING_FAILED") return "FAILED";
     if (status === "WAITING_UPLOAD") return "WAITING_UPLOAD";
     return "PROCESSING";
+  }
+
+  async getPostStats(input: { accessToken: string; postUrn: string }): Promise<PostStats> {
+    const res = await this.send(
+      "Read post stats",
+      `${API}/socialMetadata/${encodeURIComponent(input.postUrn)}`,
+      { method: "GET", headers: this.headers(input.accessToken) },
+      [200],
+    );
+    const body = (await res.json()) as {
+      reactionSummaries?: Record<string, { count?: number }>;
+      commentSummary?: { count?: number; topLevelCount?: number };
+      reshareSummary?: { count?: number };
+    };
+    const reactionsByType: Record<string, number> = {};
+    for (const [type, summary] of Object.entries(body.reactionSummaries ?? {})) {
+      reactionsByType[type] = summary?.count ?? 0;
+    }
+    return {
+      reactions: Object.values(reactionsByType).reduce((a, b) => a + b, 0),
+      reactionsByType,
+      comments: body.commentSummary?.count ?? 0,
+      reshares: body.reshareSummary?.count ?? null,
+    };
   }
 }

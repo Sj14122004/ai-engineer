@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS scheduled_posts (
   content            TEXT        NOT NULL CHECK (char_length(content) BETWEEN 1 AND 3000),
   scheduled_at       TIMESTAMPTZ NOT NULL,
   status             TEXT        NOT NULL DEFAULT 'scheduled'
-                     CHECK (status IN ('scheduled', 'processing', 'published', 'failed')),
+                     CHECK (status IN ('scheduled', 'processing', 'published', 'failed', 'cancelled')),
   -- Same key = same post. Stops a double-submitted form from creating two posts.
   idempotency_key    TEXT        NOT NULL UNIQUE,
   attempts           INTEGER     NOT NULL DEFAULT 0,
@@ -62,18 +62,49 @@ CREATE TABLE IF NOT EXISTS post_attempts (
   UNIQUE (post_id, attempt_number)
 );
 
--- An optional photo or video attached to a post. The file is kept here until the
+-- Photos (up to 20) or one video attached to a post. Files are kept here until the
 -- post is published (Render's disk is wiped on restart), then the bytes are cleared.
 CREATE TABLE IF NOT EXISTS post_media (
-  post_id             BIGINT      PRIMARY KEY REFERENCES scheduled_posts(id) ON DELETE CASCADE,
+  post_id             BIGINT      NOT NULL REFERENCES scheduled_posts(id) ON DELETE CASCADE,
+  position            INTEGER     NOT NULL DEFAULT 0,   -- order of photos in the post
   media_type          TEXT        NOT NULL CHECK (media_type IN ('image', 'video')),
   mime_type           TEXT        NOT NULL,
   file_name           TEXT        NOT NULL,
   size_bytes          INTEGER     NOT NULL,
   data                BYTEA,                  -- NULL once published
   linkedin_asset_urn  TEXT,                   -- set after upload; retries reuse it
-  created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (post_id, position)
 );
+
+-- ---- Upgrades for databases created by earlier versions (safe to re-run) ----
+
+-- "cancelled" status (Cancel button on scheduled posts).
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conname = 'scheduled_posts_status_check'
+       AND pg_get_constraintdef(oid) LIKE '%cancelled%'
+  ) THEN
+    ALTER TABLE scheduled_posts DROP CONSTRAINT IF EXISTS scheduled_posts_status_check;
+    ALTER TABLE scheduled_posts ADD CONSTRAINT scheduled_posts_status_check
+      CHECK (status IN ('scheduled', 'processing', 'published', 'failed', 'cancelled'));
+  END IF;
+END $$;
+
+-- Several photos per post: the key becomes (post_id, position).
+ALTER TABLE post_media ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.key_column_usage
+     WHERE table_name = 'post_media' AND constraint_name = 'post_media_pkey' AND column_name = 'position'
+  ) THEN
+    ALTER TABLE post_media DROP CONSTRAINT IF EXISTS post_media_pkey;
+    ALTER TABLE post_media ADD CONSTRAINT post_media_pkey PRIMARY KEY (post_id, position);
+  END IF;
+END $$;
 
 -- Only this app's server (connecting as the table owner) may touch these tables.
 -- On Supabase this blocks the auto-generated public REST API; owners bypass RLS.

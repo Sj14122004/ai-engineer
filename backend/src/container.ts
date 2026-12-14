@@ -1,4 +1,5 @@
 import type { Pool } from "pg";
+import { ClaudeWritingAssistant, type WritingAssistant } from "./ai/writer";
 import type { Config } from "./config";
 import { createPool } from "./db/pool";
 import { HttpLinkedInClient } from "./linkedin/client";
@@ -52,5 +53,9 @@ export function buildContainer(config: Config) {
     processingTimeoutMs: config.PROCESSING_TIMEOUT_MS,
   });
 
-  return { config, logger, pool, cipher, accounts, posts, oauthStates, oauth, linkedin, publisher, worker };
+  const writer: WritingAssistant | null = config.ANTHROPIC_API_KEY
+    ? new ClaudeWritingAssistant(config.ANTHROPIC_API_KEY, logger)
+    : null;
+
+  return { config, logger, pool, cipher, accounts, posts, oauthStates, oauth, linkedin, publisher, worker, media, writer };
 }

@@ -20,10 +20,16 @@
   </header>
 
   <main class="wrap">
+    <div id="token-banner" class="banner" role="status" aria-live="polite" hidden>
+      <p id="token-banner-text"></p>
+      <a class="btn btn-outline" href="/auth/linkedin">Reconnect LinkedIn</a>
+    </div>
+
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
 
     <section class="block" aria-labelledby="compose-heading">
       <h2 id="compose-heading">Schedule a LinkedIn post</h2>
+      <p id="edit-hint" class="edit-hint" hidden></p>
 
       <p id="connect-hint" class="muted" hidden>
         Connect your LinkedIn account first. Posts are published from the account you connect.
@@ -43,20 +49,37 @@
           <textarea id="content" name="content" rows="7" maxlength="3000"
             placeholder="What do you want to share?" aria-describedby="content-error"></textarea>
           <p id="content-error" class="field-error" hidden></p>
+
+          <div class="ai">
+            <button id="ai-toggle" type="button" class="btn btn-text" aria-expanded="false" aria-controls="ai-panel">
+              Write with AI
+            </button>
+            <div id="ai-panel" class="ai-panel" hidden>
+              <p id="ai-message" class="ai-message" hidden></p>
+              <div id="ai-actions" class="ai-actions">
+                <button type="button" class="btn btn-outline" data-action="hooks">Better opening line</button>
+                <button type="button" class="btn btn-outline" data-action="shorten">Make it shorter</button>
+                <button type="button" class="btn btn-outline" data-action="polish">Fix grammar and spacing</button>
+                <button type="button" class="btn btn-outline" data-action="hashtags">Add hashtags</button>
+              </div>
+              <p id="ai-status" class="muted small" aria-live="polite"></p>
+              <ol id="ai-results" class="ai-results"></ol>
+            </div>
+          </div>
         </div>
 
         <div class="field">
-          <label for="media">Photo or video <span class="muted optional">(optional)</span></label>
-          <input id="media" name="media" type="file" accept="image/jpeg,image/png,image/gif,video/mp4"
-            aria-describedby="media-help media-error" />
-          <p id="media-help" class="muted small">JPG, PNG or GIF up to 8 MB, or an MP4 video up to 50 MB.</p>
-          <div id="media-preview" class="media-preview" hidden>
-            <div id="media-preview-box" class="media-preview-box"></div>
-            <div class="media-preview-info">
-              <span id="media-name"></span>
-              <button id="media-remove" type="button" class="btn btn-text">Remove</button>
-            </div>
+          <label for="media">Photos or video <span class="muted optional">(optional)</span></label>
+          <div id="current-media" class="current-media" hidden>
+            <span id="current-media-text"></span>
+            <button id="current-media-remove" type="button" class="btn btn-text">Remove</button>
           </div>
+          <input id="media" name="media" type="file" multiple accept="image/jpeg,image/png,image/gif,video/mp4"
+            aria-describedby="media-help media-error" />
+          <p id="media-help" class="muted small">
+            Up to 20 photos (JPG, PNG or GIF, 8 MB each), or one MP4 video up to 50 MB.
+          </p>
+          <ul id="media-grid" class="media-grid" aria-label="Files to post" hidden></ul>
           <p id="media-error" class="field-error" hidden></p>
         </div>
 
@@ -67,7 +90,10 @@
           <p id="time-error" class="field-error" hidden></p>
         </div>
 
-        <button id="submit-btn" type="submit" class="btn btn-solid">Schedule post</button>
+        <div class="form-actions">
+          <button id="submit-btn" type="submit" class="btn btn-solid">Schedule post</button>
+          <button id="cancel-edit-btn" type="button" class="btn btn-text" hidden>Stop editing</button>
+        </div>
       </form>
     </section>
 
@@ -84,6 +110,7 @@
         <li><span class="mark mark-processing" aria-hidden="true"></span>Publishing</li>
         <li><span class="mark mark-published" aria-hidden="true"></span>Published</li>
         <li><span class="mark mark-failed" aria-hidden="true"></span>Failed</li>
+        <li><span class="mark mark-cancelled" aria-hidden="true"></span>Cancelled</li>
       </ul>
       <ol id="post-list" class="post-list"></ol>
       <p id="posts-empty" class="empty" hidden>No posts yet. Schedule one above and it will show up here.</p>

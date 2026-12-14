@@ -162,8 +162,51 @@ describe("HttpLinkedInClient media uploads", () => {
     const { client, calls } = routes({
       "/rest/posts": () => new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:5" } }),
     });
-    await client.createPost({ accessToken: "tok", memberId: "abc123", text: "hi", mediaUrn: "urn:li:image:1" });
+    await client.createPost({ accessToken: "tok", memberId: "abc123", text: "hi", mediaUrns: ["urn:li:image:1"] });
     expect(JSON.parse(calls[0].init.body as string).content).toEqual({ media: { id: "urn:li:image:1" } });
+  });
+
+  it("sends several photos as a multi-image post", async () => {
+    const { client, calls } = routes({
+      "/rest/posts": () => new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:6" } }),
+    });
+    await client.createPost({
+      accessToken: "tok",
+      memberId: "abc123",
+      text: "hi",
+      mediaUrns: ["urn:li:image:1", "urn:li:image:2"],
+    });
+    expect(JSON.parse(calls[0].init.body as string).content).toEqual({
+      multiImage: { images: [{ id: "urn:li:image:1" }, { id: "urn:li:image:2" }] },
+    });
+  });
+
+  it("sends no content for a text-only post", async () => {
+    const { client, calls } = routes({
+      "/rest/posts": () => new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:7" } }),
+    });
+    await client.createPost({ accessToken: "tok", memberId: "abc123", text: "hi", mediaUrns: [] });
+    expect(JSON.parse(calls[0].init.body as string).content).toBeUndefined();
+  });
+
+  it("adds up reactions, comments and reshares", async () => {
+    const { client, calls } = routes({
+      "/rest/socialMetadata/": () =>
+        Response.json({
+          reactionSummaries: { LIKE: { count: 4, reactionType: "LIKE" }, PRAISE: { count: 1, reactionType: "PRAISE" } },
+          commentSummary: { count: 2, topLevelCount: 2 },
+        }),
+    });
+    const stats = await client.getPostStats({ accessToken: "tok", postUrn: "urn:li:share:9" });
+    expect(calls[0].url).toContain(encodeURIComponent("urn:li:share:9"));
+    expect(stats).toEqual({ reactions: 5, reactionsByType: { LIKE: 4, PRAISE: 1 }, comments: 2, reshares: null });
+  });
+
+  it("reports a 403 on stats as a permanent error with its status", async () => {
+    const { client } = routes({ "/rest/socialMetadata/": () => new Response("{}", { status: 403 }) });
+    const err = await errorFrom(client.getPostStats({ accessToken: "t", postUrn: "urn:li:share:1" }));
+    expect(err.status).toBe(403);
+    expect(err.kind).toBe("permanent");
   });
 
   it("classifies upload errors like other LinkedIn errors", async () => {
