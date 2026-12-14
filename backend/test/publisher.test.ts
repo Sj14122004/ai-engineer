@@ -23,7 +23,6 @@ function setup(
     uploadImage: vi.fn(opts.uploadImage ?? (async () => "urn:li:image:new")),
     uploadVideo: vi.fn(async () => "urn:li:video:new"),
     getMediaStatus: vi.fn(async (): Promise<MediaStatus> => (statuses.length > 1 ? statuses.shift()! : statuses[0])),
-    getPostStats: vi.fn(),
   };
   const media = {
     findForPublish: vi.fn(async () => opts.media ?? []),

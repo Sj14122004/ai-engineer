@@ -73,8 +73,6 @@ const state = {
   editing: null,
   /** While editing: the user removed the post's current photos/video. */
   removeCurrentMedia: false,
-  /** Likes/comments per post id, so polling doesn't wipe them. */
-  stats: new Map(),
   aiConfigured: null,
   aiBusy: false,
 };
@@ -314,19 +312,6 @@ function renderAttempts(container, attempts) {
   );
 }
 
-function renderStats(post) {
-  const data = state.stats.get(post.id);
-  if (!data) return null;
-  if (data.loading) return el("p", { className: "post-stats muted", text: "Loading likes and comments…" });
-  if (data.error) return el("p", { className: "post-stats", text: data.error });
-  if (!data.available) return el("p", { className: "post-stats", text: data.reason });
-
-  const s = data.stats;
-  const parts = [plural(s.reactions, "reaction", "reactions"), plural(s.comments, "comment", "comments")];
-  if (s.reshares !== null) parts.push(plural(s.reshares, "repost", "reposts"));
-  return el("p", { className: "post-stats" }, [el("strong", { text: parts.join(", ") })]);
-}
-
 function postActions(post) {
   const actions = [];
   if (post.status === "scheduled") {
@@ -346,7 +331,6 @@ function postActions(post) {
       button("Delete", "btn-text", (b) => deletePost(post, b)),
     );
   } else if (post.status === "published" && post.linkedinPostUrn) {
-    const statsShown = state.stats.has(post.id) && !state.stats.get(post.id).loading;
     actions.push(
       el("a", {
         className: "btn btn-outline",
@@ -355,7 +339,6 @@ function postActions(post) {
         rel: "noopener",
         text: "View on LinkedIn",
       }),
-      button(statsShown ? "Refresh likes and comments" : "Show likes and comments", "btn-text", () => loadStats(post)),
     );
   }
   return actions.length ? el("div", { className: "post-actions" }, actions) : null;
@@ -382,9 +365,6 @@ function renderPost(post) {
     const prefix = post.status === "failed" ? "" : "Last attempt: ";
     item.append(el("p", { className: "post-error", text: prefix + post.lastError }));
   }
-
-  const stats = post.status === "published" ? renderStats(post) : null;
-  if (stats) item.append(stats);
 
   const actions = postActions(post);
   if (actions) item.append(actions);
@@ -469,7 +449,6 @@ async function deletePost(post, btn) {
   try {
     await api(`/api/posts/${post.id}`, { method: "DELETE" });
     if (state.editing && state.editing.id === post.id) stopEditing();
-    state.stats.delete(post.id);
     await afterChange("Post deleted.");
   } catch (err) {
     showNotice(err.message, { error: true });
@@ -493,18 +472,6 @@ async function clearFailedPosts() {
   } finally {
     els.clearFailed.disabled = false;
   }
-}
-
-async function loadStats(post) {
-  state.stats.set(post.id, { loading: true });
-  renderPosts();
-  try {
-    const { body } = await api(`/api/posts/${post.id}/stats`);
-    state.stats.set(post.id, body);
-  } catch (err) {
-    state.stats.set(post.id, { error: err.message });
-  }
-  renderPosts();
 }
 
 function renderPosts() {

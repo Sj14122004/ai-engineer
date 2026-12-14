@@ -3,11 +3,8 @@ import { Router, type RequestHandler } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { AI_ACTIONS, AiError, type WritingAssistant } from "../ai/writer";
-import type { LinkedInPublisher } from "../linkedin/client";
-import { LinkedInApiError } from "../linkedin/errors";
 import { MAX_PHOTOS, MAX_VIDEO_BYTES, checkMediaSet, detectMedia } from "../media/mediaFile";
 import type { Account, AccountRepository } from "../repositories/accounts";
-import type { TokenCipher } from "../security/tokenCipher";
 import type { NewMedia, Post, PostRepository } from "../repositories/posts";
 import { HttpError } from "./errors";
 
@@ -42,9 +39,7 @@ const aiSchema = z.object({
   text: z.string().trim().min(1, "Write a draft first").max(3000, "LinkedIn allows at most 3000 characters"),
 });
 
-function postUrl(urn: string): string {
-  return `https://www.linkedin.com/feed/update/${urn}/`;
-}
+
 
 export function toPostJson(post: Post) {
   return {
@@ -146,9 +141,7 @@ function checkTokenOutlives(account: Account, when: Date) {
 export function apiRoutes(deps: {
   accounts: AccountRepository;
   posts: PostRepository;
-  cipher: Pick<TokenCipher, "decrypt">;
   maxAttempts: number;
-  linkedin?: Pick<LinkedInPublisher, "getPostStats">;
   writer?: WritingAssistant | null;
 }): Router {
   const router = Router();
@@ -298,41 +291,6 @@ export function apiRoutes(deps: {
     const post = await deps.posts.findById(id);
     if (!post) throw new HttpError(404, "post_not_found", "Post not found");
     throw new HttpError(409, "not_deletable", "Posts that are publishing or already published can't be deleted here.");
-  });
-
-  // Likes, comments and shares of a published post.
-  router.get("/api/posts/:id/stats", async (req, res) => {
-    const id = parseId(req.params.id);
-    const post = await deps.posts.findById(id);
-    if (!post) throw new HttpError(404, "post_not_found", "Post not found");
-    if (post.status !== "published" || !post.linkedinPostUrn) {
-      throw new HttpError(409, "not_published", "Stats are only available for published posts.");
-    }
-    const url = postUrl(post.linkedinPostUrn);
-    const unavailable = (reason: string) => res.json({ available: false, reason, url });
-
-    const account = await deps.accounts.findWithToken(post.accountId);
-    if (!account || !deps.linkedin) return unavailable("The LinkedIn account for this post is no longer connected.");
-    if (account.tokenExpiresAt.getTime() <= Date.now()) {
-      return unavailable("The LinkedIn connection has expired. Reconnect LinkedIn to see stats.");
-    }
-    let accessToken: string;
-    try {
-      accessToken = deps.cipher.decrypt(account.accessTokenEncrypted);
-    } catch {
-      return unavailable("The stored LinkedIn token could not be read. Reconnect LinkedIn.");
-    }
-
-    try {
-      const stats = await deps.linkedin.getPostStats({ accessToken, postUrn: post.linkedinPostUrn });
-      res.json({ available: true, stats, url });
-    } catch (err) {
-      if (err instanceof LinkedInApiError && (err.status === 403 || err.status === 401)) {
-        // Reading engagement needs r_member_social, which LinkedIn only grants to approved apps.
-        return unavailable("LinkedIn doesn't let this app read likes and comments yet. Open the post on LinkedIn to see them.");
-      }
-      throw new HttpError(502, "linkedin_error", "Couldn't load stats from LinkedIn. Try again in a minute.");
-    }
   });
 
   // Whether "Write with AI" is set up on this server.

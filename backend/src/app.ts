@@ -3,7 +3,6 @@ import express, { type Express } from "express";
 import { pinoHttp } from "pino-http";
 import type { Logger } from "./logger";
 import type { WritingAssistant } from "./ai/writer";
-import type { LinkedInPublisher } from "./linkedin/client";
 import type { LinkedInOAuth } from "./linkedin/oauth";
 import type { AccountRepository } from "./repositories/accounts";
 import type { OAuthStateRepository } from "./repositories/oauthStates";
@@ -21,8 +20,6 @@ export interface AppDeps {
   cipher: TokenCipher;
   logger: Logger;
   maxAttempts: number;
-  /** For likes/comments/shares of published posts. */
-  linkedin?: Pick<LinkedInPublisher, "getPostStats">;
   /** "Write with AI". Null when ANTHROPIC_API_KEY isn't set. */
   writer?: WritingAssistant | null;
   frontendDir?: string;

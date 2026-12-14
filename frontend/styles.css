@@ -543,11 +543,6 @@ input[type="file"]::file-selector-button:hover {
   overflow: hidden;
 }
 
-.post-stats {
-  margin-top: 0.5rem;
-  font-size: 0.9375rem;
-}
-
 .post-error {
   margin-top: 0.625rem;
   padding: 0.625rem 0.75rem;

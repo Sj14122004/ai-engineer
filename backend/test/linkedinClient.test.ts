@@ -189,26 +189,6 @@ describe("HttpLinkedInClient media uploads", () => {
     expect(JSON.parse(calls[0].init.body as string).content).toBeUndefined();
   });
 
-  it("adds up reactions, comments and reshares", async () => {
-    const { client, calls } = routes({
-      "/rest/socialMetadata/": () =>
-        Response.json({
-          reactionSummaries: { LIKE: { count: 4, reactionType: "LIKE" }, PRAISE: { count: 1, reactionType: "PRAISE" } },
-          commentSummary: { count: 2, topLevelCount: 2 },
-        }),
-    });
-    const stats = await client.getPostStats({ accessToken: "tok", postUrn: "urn:li:share:9" });
-    expect(calls[0].url).toContain(encodeURIComponent("urn:li:share:9"));
-    expect(stats).toEqual({ reactions: 5, reactionsByType: { LIKE: 4, PRAISE: 1 }, comments: 2, reshares: null });
-  });
-
-  it("reports a 403 on stats as a permanent error with its status", async () => {
-    const { client } = routes({ "/rest/socialMetadata/": () => new Response("{}", { status: 403 }) });
-    const err = await errorFrom(client.getPostStats({ accessToken: "t", postUrn: "urn:li:share:1" }));
-    expect(err.status).toBe(403);
-    expect(err.kind).toBe("permanent");
-  });
-
   it("classifies upload errors like other LinkedIn errors", async () => {
     const { client } = routes({ "images?action=initializeUpload": () => new Response("", { status: 503 }) });
     const err = await errorFrom(client.uploadImage({ accessToken: "t", memberId: "m", data: Buffer.from("x") }));

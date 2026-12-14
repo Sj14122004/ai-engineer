@@ -7,7 +7,6 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AiError } from "../src/ai/writer";
 import { createApp } from "../src/app";
-import { LinkedInApiError } from "../src/linkedin/errors";
 import { createPool } from "../src/db/pool";
 import { migrate } from "../src/db/migrate";
 import { LinkedInOAuth } from "../src/linkedin/oauth";
@@ -496,8 +495,7 @@ describe.skipIf(!url)("database integration", () => {
     });
   });
 
-  describe("post stats and AI writing", () => {
-    const getPostStats = vi.fn();
+  describe("AI writing", () => {
     const suggest = vi.fn();
     const fullApp = createApp({
       accounts,
@@ -507,41 +505,7 @@ describe.skipIf(!url)("database integration", () => {
       cipher,
       logger: silentLogger,
       maxAttempts: 5,
-      linkedin: { getPostStats },
       writer: { suggest },
-    });
-
-    async function publishedPost() {
-      const post = await insertDuePost("s1");
-      await posts.claimNextDue();
-      await posts.markPublished(post.id, "urn:li:share:77");
-      return post;
-    }
-
-    it("returns likes, comments and shares", async () => {
-      const post = await publishedPost();
-      getPostStats.mockResolvedValueOnce({ reactions: 3, reactionsByType: { LIKE: 3 }, comments: 1, reshares: 0 });
-      const res = await request(fullApp).get(`/api/posts/${post.id}/stats`);
-      expect(res.body).toEqual({
-        available: true,
-        stats: { reactions: 3, reactionsByType: { LIKE: 3 }, comments: 1, reshares: 0 },
-        url: "https://www.linkedin.com/feed/update/urn:li:share:77/",
-      });
-      expect(getPostStats).toHaveBeenCalledWith({ accessToken: "tok", postUrn: "urn:li:share:77" });
-    });
-
-    it("explains when LinkedIn doesn't allow reading stats", async () => {
-      const post = await publishedPost();
-      getPostStats.mockRejectedValueOnce(new LinkedInApiError("no", "permanent", 403));
-      const res = await request(fullApp).get(`/api/posts/${post.id}/stats`);
-      expect(res.status).toBe(200);
-      expect(res.body.available).toBe(false);
-      expect(res.body.reason).toContain("Open the post on LinkedIn");
-    });
-
-    it("only has stats for published posts", async () => {
-      const post = await insertDuePost("s2");
-      expect((await request(fullApp).get(`/api/posts/${post.id}/stats`)).status).toBe(409);
     });
 
     it("says when AI writing has no API key", async () => {
