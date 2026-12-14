@@ -422,6 +422,14 @@ input[type="file"]::file-selector-button:hover {
 
 .post-actions {
   margin-top: 0.75rem;
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+}
+
+.head-actions {
+  display: flex;
+  gap: 1.25rem;
 }
 
 .post-meta {

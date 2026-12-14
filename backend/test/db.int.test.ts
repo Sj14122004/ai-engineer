@@ -320,6 +320,46 @@ describe.skipIf(!url)("database integration", () => {
     });
   });
 
+  describe("deleting failed posts", () => {
+    async function makeFailed(key: string) {
+      const post = await insertDuePost(key);
+      await posts.claimNextDue();
+      await posts.recordAttempt({ postId: post.id, attemptNumber: 1, startedAt: new Date(), outcome: "failed", errorMessage: "x" });
+      await posts.markFailed(post.id, "boom");
+      return post;
+    }
+
+    it("deletes one failed post with its history", async () => {
+      const post = await makeFailed("d1");
+      const res = await request(app).delete(`/api/posts/${post.id}`);
+      expect(res.status).toBe(204);
+      expect(await posts.findById(post.id)).toBeNull();
+      const { rows } = await pool.query(`SELECT count(*)::int AS n FROM post_attempts WHERE post_id = $1`, [post.id]);
+      expect(rows[0].n).toBe(0);
+    });
+
+    it("won't delete a post that isn't failed", async () => {
+      const post = await insertDuePost("d2");
+      expect((await request(app).delete(`/api/posts/${post.id}`)).status).toBe(409);
+      expect(await posts.findById(post.id)).not.toBeNull();
+      expect((await request(app).delete(`/api/posts/99999`)).status).toBe(404);
+    });
+
+    it("clears all failed posts and nothing else", async () => {
+      await makeFailed("d3");
+      await makeFailed("d4");
+      const keep = await insertDuePost("d5");
+      const res = await request(app).delete(`/api/posts?status=failed`);
+      expect(res.body).toEqual({ deleted: 2 });
+      const left = await posts.list();
+      expect(left.map((p) => p.id)).toEqual([keep.id]);
+    });
+
+    it("requires the failed filter to clear", async () => {
+      expect((await request(app).delete(`/api/posts`)).status).toBe(400);
+    });
+  });
+
   describe("reading data", () => {
     it("lists accounts without exposing tokens", async () => {
       const res = await request(app).get("/api/accounts");

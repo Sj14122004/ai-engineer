@@ -36,6 +36,7 @@ const els = {
   mediaError: $("media-error"),
   submit: $("submit-btn"),
   refresh: $("refresh-btn"),
+  clearFailed: $("clear-failed-btn"),
   list: $("post-list"),
   empty: $("posts-empty"),
 };
@@ -257,7 +258,9 @@ function renderPost(post) {
   if (post.status === "failed") {
     const retryBtn = el("button", { type: "button", className: "btn btn-outline post-retry", text: "Try again" });
     retryBtn.addEventListener("click", () => retryPost(post, retryBtn));
-    item.append(el("div", { className: "post-actions" }, [retryBtn]));
+    const deleteBtn = el("button", { type: "button", className: "btn btn-text", text: "Delete" });
+    deleteBtn.addEventListener("click", () => deletePost(post, deleteBtn));
+    item.append(el("div", { className: "post-actions" }, [retryBtn, deleteBtn]));
   }
 
   if (post.status === "published" && post.linkedinPostUrn) {
@@ -327,8 +330,45 @@ async function retryPost(post, button) {
   }
 }
 
+async function deletePost(post, button) {
+  if (!window.confirm("Delete this failed post? This can't be undone.")) return;
+  hideNotice();
+  button.disabled = true;
+  try {
+    await api(`/api/posts/${post.id}`, { method: "DELETE" });
+    showNotice("Post deleted.");
+    state.lastPostsJson = "";
+    await loadPosts();
+  } catch (err) {
+    showNotice(err.message, { error: true });
+    button.disabled = false;
+  }
+}
+
+async function clearFailedPosts() {
+  const count = state.posts.filter((p) => p.status === "failed").length;
+  if (count === 0) return;
+  const noun = count === 1 ? "failed post" : "failed posts";
+  if (!window.confirm(`Delete ${count} ${noun}? This can't be undone.`)) return;
+  hideNotice();
+  els.clearFailed.disabled = true;
+  try {
+    const { body } = await api("/api/posts?status=failed", { method: "DELETE" });
+    showNotice(`Deleted ${body.deleted} ${body.deleted === 1 ? "failed post" : "failed posts"}.`);
+    state.lastPostsJson = "";
+    await loadPosts();
+  } catch (err) {
+    showNotice(err.message, { error: true });
+  } finally {
+    els.clearFailed.disabled = false;
+  }
+}
+
 function renderPosts() {
   els.list.replaceChildren(...state.posts.map(renderPost));
+  const failedCount = state.posts.filter((p) => p.status === "failed").length;
+  els.clearFailed.hidden = failedCount === 0;
+  els.clearFailed.textContent = `Clear failed (${failedCount})`;
   els.empty.hidden = state.posts.length > 0;
   els.list.hidden = state.posts.length === 0;
 }
@@ -522,6 +562,7 @@ function init() {
   els.account.addEventListener("change", () => {
     state.idempotencyKey = newKey();
   });
+  els.clearFailed.addEventListener("click", clearFailedPosts);
   els.refresh.addEventListener("click", () => {
     state.lastPostsJson = "";
     loadPosts();

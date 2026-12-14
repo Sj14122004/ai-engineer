@@ -74,7 +74,10 @@
     <section class="block" aria-labelledby="posts-heading">
       <div class="section-head">
         <h2 id="posts-heading">Your posts</h2>
-        <button id="refresh-btn" type="button" class="btn btn-text">Refresh</button>
+        <div class="head-actions">
+          <button id="clear-failed-btn" type="button" class="btn btn-text" hidden>Clear failed</button>
+          <button id="refresh-btn" type="button" class="btn btn-text">Refresh</button>
+        </div>
       </div>
       <ul class="legend" aria-label="Status key">
         <li><span class="mark mark-scheduled" aria-hidden="true"></span>Scheduled</li>

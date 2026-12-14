@@ -239,6 +239,18 @@ export class PostRepository implements PostStateStore {
     return res.rowCount === 1;
   }
 
+  /** Deletes one failed post (its file and attempt history go with it). */
+  async deleteFailed(id: number): Promise<boolean> {
+    const res = await this.db.query(`DELETE FROM scheduled_posts WHERE id = $1 AND status = 'failed'`, [id]);
+    return res.rowCount === 1;
+  }
+
+  /** Deletes every failed post. Returns how many were removed. */
+  async deleteAllFailed(): Promise<number> {
+    const res = await this.db.query(`DELETE FROM scheduled_posts WHERE status = 'failed'`);
+    return res.rowCount ?? 0;
+  }
+
   /**
    * "Try again": puts a failed post back in the queue to publish now.
    * Attempt numbers keep counting (the history stays intact) and it gets a

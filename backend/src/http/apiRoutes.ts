@@ -189,6 +189,27 @@ export function apiRoutes(deps: {
     res.json({ post: toPostJson(updated) });
   });
 
+  // Delete one failed post.
+  router.delete("/api/posts/:id", async (req, res) => {
+    const id = parseId(req.params.id);
+    if (await deps.posts.deleteFailed(id)) {
+      res.status(204).end();
+      return;
+    }
+    const post = await deps.posts.findById(id);
+    if (!post) throw new HttpError(404, "post_not_found", "Post not found");
+    throw new HttpError(409, "not_failed", "Only failed posts can be deleted.");
+  });
+
+  // Clear all failed posts: DELETE /api/posts?status=failed
+  router.delete("/api/posts", async (req, res) => {
+    if (req.query.status !== "failed") {
+      throw new HttpError(400, "invalid_filter", "Add ?status=failed. Only failed posts can be cleared.");
+    }
+    const deleted = await deps.posts.deleteAllFailed();
+    res.json({ deleted });
+  });
+
   router.get("/api/posts", async (_req, res) => {
     const posts = await deps.posts.list();
     res.json({ posts: posts.map(toPostJson) });
