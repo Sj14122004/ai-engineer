@@ -47,8 +47,8 @@ export class PostPublisher {
       return;
     }
 
-    const fail = async (message: string, httpStatus?: number) => {
-      await posts.markFailed(post.id, message);
+    const fail = async (message: string, httpStatus?: number, outcomeUnknown = false) => {
+      await posts.markFailed(post.id, message, ...(outcomeUnknown ? [true] : []));
       await posts.recordAttempt({
         postId: post.id,
         attemptNumber: post.attempts,
@@ -161,7 +161,7 @@ export class PostPublisher {
     apiErr: LinkedInApiError,
     startedAt: Date,
     log: Logger,
-    fail: (message: string, httpStatus?: number) => Promise<void>,
+    fail: (message: string, httpStatus?: number, outcomeUnknown?: boolean) => Promise<void>,
   ): Promise<void> {
     if (apiErr.kind === "retryable" && post.attempts < post.maxAttempts) {
       const delay = retryDelayMs(post.attempts, this.deps.retryPolicy, apiErr.retryAfterMs);
@@ -190,7 +190,7 @@ export class PostPublisher {
     } else if (apiErr.status === 401) {
       message = `${apiErr.message}. Reconnect the LinkedIn account.`;
     }
-    await fail(message, apiErr.status);
+    await fail(message, apiErr.status, apiErr.kind === "ambiguous");
   }
 }
 

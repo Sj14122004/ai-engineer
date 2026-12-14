@@ -254,6 +254,12 @@ function renderPost(post) {
     item.append(el("p", { className: "post-error", text: prefix + post.lastError }));
   }
 
+  if (post.status === "failed") {
+    const retryBtn = el("button", { type: "button", className: "btn btn-outline post-retry", text: "Try again" });
+    retryBtn.addEventListener("click", () => retryPost(post, retryBtn));
+    item.append(el("div", { className: "post-actions" }, [retryBtn]));
+  }
+
   if (post.status === "published" && post.linkedinPostUrn) {
     item.append(
       el("p", { className: "post-meta" }, [
@@ -291,6 +297,34 @@ function renderPost(post) {
   }
 
   return item;
+}
+
+async function retryPost(post, button) {
+  if (
+    post.outcomeUnknown &&
+    !window.confirm(
+      "LinkedIn may already have published this post.\n\n" +
+        "Check your LinkedIn feed first. If it's not there, press OK to try again.",
+    )
+  ) {
+    return;
+  }
+  hideNotice();
+  button.disabled = true;
+  button.textContent = "Trying again…";
+  try {
+    await api(`/api/posts/${post.id}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ confirmOutcomeUnknown: post.outcomeUnknown }),
+    });
+    showNotice("Trying again now. The status below will update in a few seconds.");
+    state.lastPostsJson = "";
+    await loadPosts();
+  } catch (err) {
+    showNotice(err.message, { error: true });
+    button.disabled = false;
+    button.textContent = "Try again";
+  }
 }
 
 function renderPosts() {

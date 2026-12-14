@@ -29,6 +29,7 @@ export function toPostJson(post: Post) {
     linkedinPostUrn: post.linkedinPostUrn,
     publishedAt: post.publishedAt,
     lastError: post.lastError,
+    outcomeUnknown: post.outcomeUnknown,
     media: post.media ?? null,
     createdAt: post.createdAt,
     updatedAt: post.updatedAt,
@@ -160,6 +161,32 @@ export function apiRoutes(deps: {
       return;
     }
     res.status(201).json({ post: toPostJson(post), duplicate: false });
+  });
+
+  // "Try again" on a failed post.
+  router.post("/api/posts/:id/retry", async (req, res) => {
+    const id = parseId(req.params.id);
+    const post = await deps.posts.findById(id);
+    if (!post) throw new HttpError(404, "post_not_found", "Post not found");
+    if (post.status !== "failed" || post.linkedinPostUrn) {
+      throw new HttpError(409, "not_failed", "Only failed posts can be tried again.");
+    }
+    if (post.outcomeUnknown && req.body?.confirmOutcomeUnknown !== true) {
+      throw new HttpError(
+        409,
+        "outcome_unknown",
+        "LinkedIn may already have published this post. Check your LinkedIn feed before trying again.",
+      );
+    }
+    const account = await deps.accounts.findById(post.accountId);
+    if (!account) throw new HttpError(400, "account_not_found", "The LinkedIn account for this post is no longer connected.");
+    if (account.tokenExpiresAt.getTime() <= Date.now()) {
+      throw new HttpError(400, "token_expired", "The LinkedIn connection has expired. Reconnect LinkedIn, then try again.");
+    }
+
+    const updated = await deps.posts.retryFailed(id, deps.maxAttempts);
+    if (!updated) throw new HttpError(409, "not_failed", "Only failed posts can be tried again.");
+    res.json({ post: toPostJson(updated) });
   });
 
   router.get("/api/posts", async (_req, res) => {

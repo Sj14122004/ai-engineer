@@ -26,6 +26,8 @@ export interface Post {
   linkedinPostUrn: string | null;
   publishedAt: Date | null;
   lastError: string | null;
+  /** Failed in a way where LinkedIn may still have published it. */
+  outcomeUnknown: boolean;
   createdAt: Date;
   updatedAt: Date;
   /** Filled by create/list/findById. The worker reads the file through MediaRepository. */
@@ -56,6 +58,7 @@ function toPost(row: any): Post {
     linkedinPostUrn: row.linkedin_post_urn,
     publishedAt: row.published_at,
     lastError: row.last_error,
+    outcomeUnknown: row.outcome_unknown === true,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     media: row.m_media_type
@@ -83,7 +86,7 @@ export interface NewMedia {
 export interface PostStateStore {
   markPublished(id: number, postUrn: string | null): Promise<boolean>;
   scheduleRetry(id: number, nextAttemptAt: Date, error: string): Promise<boolean>;
-  markFailed(id: number, error: string): Promise<boolean>;
+  markFailed(id: number, error: string, outcomeUnknown?: boolean): Promise<boolean>;
   recordAttempt(input: {
     postId: number;
     attemptNumber: number;
@@ -226,14 +229,34 @@ export class PostRepository implements PostStateStore {
     return res.rowCount === 1;
   }
 
-  async markFailed(id: number, error: string): Promise<boolean> {
+  async markFailed(id: number, error: string, outcomeUnknown = false): Promise<boolean> {
     const res = await this.db.query(
       `UPDATE scheduled_posts
-          SET status = 'failed', last_error = $2, locked_at = NULL, updated_at = now()
+          SET status = 'failed', last_error = $2, outcome_unknown = $3, locked_at = NULL, updated_at = now()
         WHERE id = $1 AND status = 'processing'`,
-      [id, error],
+      [id, error, outcomeUnknown],
     );
     return res.rowCount === 1;
+  }
+
+  /**
+   * "Try again": puts a failed post back in the queue to publish now.
+   * Attempt numbers keep counting (the history stays intact) and it gets a
+   * fresh set of `extraAttempts`. Never touches a post LinkedIn confirmed.
+   */
+  async retryFailed(id: number, extraAttempts: number): Promise<Post | null> {
+    const { rows } = await this.db.query(
+      `WITH u AS (
+         UPDATE scheduled_posts
+            SET status = 'scheduled', next_attempt_at = now(), max_attempts = attempts + $2,
+                last_error = NULL, outcome_unknown = false, locked_at = NULL, updated_at = now()
+          WHERE id = $1 AND status = 'failed' AND linkedin_post_urn IS NULL
+          RETURNING *
+       )
+       SELECT u.*, ${MEDIA_COLUMNS} FROM u LEFT JOIN post_media m ON m.post_id = u.id`,
+      [id, extraAttempts],
+    );
+    return rows[0] ? toPost(rows[0]) : null;
   }
 
   async recordAttempt(input: {
@@ -266,7 +289,7 @@ export class PostRepository implements PostStateStore {
   async failStuck(olderThanMs: number, message: string): Promise<Post[]> {
     const { rows } = await this.db.query(
       `UPDATE scheduled_posts
-          SET status = 'failed', last_error = $2, locked_at = NULL, updated_at = now()
+          SET status = 'failed', last_error = $2, outcome_unknown = true, locked_at = NULL, updated_at = now()
         WHERE status = 'processing'
           AND locked_at < now() - make_interval(secs => $1::double precision / 1000)
         RETURNING *`,

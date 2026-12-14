@@ -23,6 +23,7 @@ export function makePost(overrides: Partial<Post> = {}): Post {
     linkedinPostUrn: null,
     publishedAt: null,
     lastError: null,
+    outcomeUnknown: false,
     createdAt: now,
     updatedAt: now,
     ...overrides,

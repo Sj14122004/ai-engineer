@@ -274,6 +274,52 @@ describe.skipIf(!url)("database integration", () => {
     });
   });
 
+  describe("POST /api/posts/:id/retry", () => {
+    async function failedPost(key: string, outcomeUnknown: boolean) {
+      const post = await insertDuePost(key);
+      await posts.claimNextDue();
+      await posts.recordAttempt({ postId: post.id, attemptNumber: 1, startedAt: new Date(), outcome: "failed", errorMessage: "x" });
+      await posts.markFailed(post.id, "boom", outcomeUnknown);
+      return post;
+    }
+
+    it("puts a failed post back in the queue, keeping its history", async () => {
+      const post = await failedPost("f1", false);
+      const res = await request(app).post(`/api/posts/${post.id}/retry`).send({});
+      expect(res.status).toBe(200);
+      expect(res.body.post).toMatchObject({ status: "scheduled", attempts: 1, maxAttempts: 6, lastError: null });
+
+      const claimed = await posts.claimNextDue(); // due right away
+      expect(claimed!.id).toBe(post.id);
+      expect(claimed!.attempts).toBe(2); // attempt numbers keep counting
+    });
+
+    it("asks for confirmation when LinkedIn may already have the post", async () => {
+      const post = await failedPost("f2", true);
+      const blocked = await request(app).post(`/api/posts/${post.id}/retry`).send({});
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.error.code).toBe("outcome_unknown");
+
+      const ok = await request(app).post(`/api/posts/${post.id}/retry`).send({ confirmOutcomeUnknown: true });
+      expect(ok.status).toBe(200);
+      expect(ok.body.post.outcomeUnknown).toBe(false);
+    });
+
+    it("refuses posts that are not failed", async () => {
+      const post = await insertDuePost("f3");
+      const res = await request(app).post(`/api/posts/${post.id}/retry`).send({});
+      expect(res.status).toBe(409);
+    });
+
+    it("marks posts stuck mid-publish as outcome unknown", async () => {
+      const post = await insertDuePost("f4");
+      await posts.claimNextDue();
+      await pool.query(`UPDATE scheduled_posts SET locked_at = now() - interval '1 hour' WHERE id = $1`, [post.id]);
+      await posts.failStuck(600_000, "interrupted");
+      expect((await posts.findById(post.id))!.outcomeUnknown).toBe(true);
+    });
+  });
+
   describe("reading data", () => {
     it("lists accounts without exposing tokens", async () => {
       const res = await request(app).get("/api/accounts");

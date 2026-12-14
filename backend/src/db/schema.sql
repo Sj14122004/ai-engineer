@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS scheduled_posts (
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- True when a post failed in a way where LinkedIn may still have published it
+-- (timeout, crash mid-request). "Try again" asks the user to check first.
+ALTER TABLE scheduled_posts ADD COLUMN IF NOT EXISTS outcome_unknown BOOLEAN NOT NULL DEFAULT false;
+
 -- The worker only looks at due posts that are still scheduled.
 CREATE INDEX IF NOT EXISTS scheduled_posts_due_idx
   ON scheduled_posts (next_attempt_at)

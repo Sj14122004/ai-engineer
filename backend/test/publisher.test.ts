@@ -132,7 +132,7 @@ describe("PostPublisher", () => {
     });
     await publisher.process(makePost());
     expect(posts.scheduleRetry).not.toHaveBeenCalled();
-    expect(posts.markFailed).toHaveBeenCalledWith(1, expect.stringContaining("not retried"));
+    expect(posts.markFailed).toHaveBeenCalledWith(1, expect.stringContaining("not retried"), true);
   });
 
   it("treats an unexpected (non-LinkedIn) error as ambiguous", async () => {
