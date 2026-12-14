@@ -5,14 +5,31 @@ import {
   parseRetryAfter,
 } from "./errors";
 
+export type MediaStatus = "AVAILABLE" | "PROCESSING" | "FAILED" | "WAITING_UPLOAD";
+
 export interface LinkedInPublisher {
   /** Creates a public post. Resolves with LinkedIn's post URN; throws LinkedInApiError. */
-  createPost(input: { accessToken: string; memberId: string; text: string }): Promise<{ postUrn: string | null }>;
+  createPost(input: {
+    accessToken: string;
+    memberId: string;
+    text: string;
+    mediaUrn?: string;
+  }): Promise<{ postUrn: string | null }>;
+
+  /** Uploads a photo and returns its urn:li:image:… id. */
+  uploadImage(input: { accessToken: string; memberId: string; data: Buffer }): Promise<string>;
+
+  /** Uploads a video (in the parts LinkedIn asks for) and returns its urn:li:video:… id. */
+  uploadVideo(input: { accessToken: string; memberId: string; data: Buffer }): Promise<string>;
+
+  /** Whether LinkedIn has finished processing an uploaded photo or video. */
+  getMediaStatus(input: { accessToken: string; urn: string }): Promise<MediaStatus>;
 }
 
 export type FetchFn = typeof fetch;
 
-const POSTS_URL = "https://api.linkedin.com/rest/posts";
+const API = "https://api.linkedin.com/rest";
+const UPLOAD_TIMEOUT_MS = 120_000;
 
 /**
  * LinkedIn's "little text" format treats these characters as markup.
@@ -40,17 +57,41 @@ export class HttpLinkedInClient implements LinkedInPublisher {
     private readonly fetchFn: FetchFn = fetch,
   ) {}
 
-  async createPost(input: { accessToken: string; memberId: string; text: string }) {
+  private headers(accessToken: string): Record<string, string> {
+    return {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      "LinkedIn-Version": this.options.apiVersion,
+      "X-Restli-Protocol-Version": "2.0.0",
+    };
+  }
+
+  /** fetch + LinkedIn error classification. `what` names the step in error messages. */
+  private async send(what: string, url: string, init: RequestInit, okStatuses: number[], timeoutMs = this.options.timeoutMs): Promise<Response> {
     let res: Response;
     try {
-      res = await this.fetchFn(POSTS_URL, {
+      res = await this.fetchFn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    } catch (err) {
+      const e = classifyNetworkError(err);
+      throw new LinkedInApiError(`${what}: ${e.message}`, e.kind);
+    }
+    if (okStatuses.includes(res.status)) return res;
+    const message = await readErrorMessage(res);
+    throw new LinkedInApiError(
+      `${what}: LinkedIn returned ${res.status}: ${message}`,
+      classifyStatus(res.status),
+      res.status,
+      parseRetryAfter(res.headers.get("retry-after")),
+    );
+  }
+
+  async createPost(input: { accessToken: string; memberId: string; text: string; mediaUrn?: string }) {
+    const res = await this.send(
+      "Create post",
+      `${API}/posts`,
+      {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${input.accessToken}`,
-          "Content-Type": "application/json",
-          "LinkedIn-Version": this.options.apiVersion,
-          "X-Restli-Protocol-Version": "2.0.0",
-        },
+        headers: this.headers(input.accessToken),
         body: JSON.stringify({
           author: `urn:li:person:${input.memberId}`,
           commentary: escapeLittleText(input.text),
@@ -60,25 +101,121 @@ export class HttpLinkedInClient implements LinkedInPublisher {
             targetEntities: [],
             thirdPartyDistributionChannels: [],
           },
+          ...(input.mediaUrn ? { content: { media: { id: input.mediaUrn } } } : {}),
           lifecycleState: "PUBLISHED",
           isReshareDisabledByAuthor: false,
         }),
-        signal: AbortSignal.timeout(this.options.timeoutMs),
-      });
-    } catch (err) {
-      throw classifyNetworkError(err);
-    }
-
-    if (res.status === 201) {
-      return { postUrn: res.headers.get("x-restli-id") };
-    }
-
-    const message = await readErrorMessage(res);
-    throw new LinkedInApiError(
-      `LinkedIn returned ${res.status}: ${message}`,
-      classifyStatus(res.status),
-      res.status,
-      parseRetryAfter(res.headers.get("retry-after")),
+      },
+      [201],
     );
+    return { postUrn: res.headers.get("x-restli-id") };
+  }
+
+  async uploadImage(input: { accessToken: string; memberId: string; data: Buffer }): Promise<string> {
+    const init = await this.send(
+      "Start photo upload",
+      `${API}/images?action=initializeUpload`,
+      {
+        method: "POST",
+        headers: this.headers(input.accessToken),
+        body: JSON.stringify({ initializeUploadRequest: { owner: `urn:li:person:${input.memberId}` } }),
+      },
+      [200],
+    );
+    const { value } = (await init.json()) as { value?: { uploadUrl?: string; image?: string } };
+    if (!value?.uploadUrl || !value.image) {
+      throw new LinkedInApiError("Start photo upload: LinkedIn response is missing uploadUrl/image", "retryable");
+    }
+
+    await this.send(
+      "Upload photo",
+      value.uploadUrl,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${input.accessToken}`, "Content-Type": "application/octet-stream" },
+        body: input.data as unknown as BodyInit,
+      },
+      [200, 201],
+      UPLOAD_TIMEOUT_MS,
+    );
+    return value.image;
+  }
+
+  async uploadVideo(input: { accessToken: string; memberId: string; data: Buffer }): Promise<string> {
+    const init = await this.send(
+      "Start video upload",
+      `${API}/videos?action=initializeUpload`,
+      {
+        method: "POST",
+        headers: this.headers(input.accessToken),
+        body: JSON.stringify({
+          initializeUploadRequest: {
+            owner: `urn:li:person:${input.memberId}`,
+            fileSizeBytes: input.data.length,
+            uploadCaptions: false,
+            uploadThumbnail: false,
+          },
+        }),
+      },
+      [200],
+    );
+    const { value } = (await init.json()) as {
+      value?: {
+        video?: string;
+        uploadToken?: string;
+        uploadInstructions?: { uploadUrl: string; firstByte: number; lastByte: number }[];
+      };
+    };
+    if (!value?.video || !value.uploadInstructions?.length) {
+      throw new LinkedInApiError("Start video upload: LinkedIn response is missing video/uploadInstructions", "retryable");
+    }
+
+    // LinkedIn splits videos into parts; each part's ETag proves it arrived.
+    const partIds: string[] = [];
+    for (const [i, part] of value.uploadInstructions.entries()) {
+      const res = await this.send(
+        `Upload video part ${i + 1}/${value.uploadInstructions.length}`,
+        part.uploadUrl,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: input.data.subarray(part.firstByte, part.lastByte + 1) as unknown as BodyInit,
+        },
+        [200, 201],
+        UPLOAD_TIMEOUT_MS,
+      );
+      const etag = res.headers.get("etag");
+      if (!etag) throw new LinkedInApiError(`Upload video part ${i + 1}: no ETag in response`, "retryable");
+      partIds.push(etag);
+    }
+
+    await this.send(
+      "Finish video upload",
+      `${API}/videos?action=finalizeUpload`,
+      {
+        method: "POST",
+        headers: this.headers(input.accessToken),
+        body: JSON.stringify({
+          finalizeUploadRequest: { video: value.video, uploadToken: value.uploadToken ?? "", uploadedPartIds: partIds },
+        }),
+      },
+      [200, 201],
+    );
+    return value.video;
+  }
+
+  async getMediaStatus(input: { accessToken: string; urn: string }): Promise<MediaStatus> {
+    const kind = input.urn.startsWith("urn:li:video:") ? "videos" : "images";
+    const res = await this.send(
+      "Check media status",
+      `${API}/${kind}/${encodeURIComponent(input.urn)}`,
+      { method: "GET", headers: this.headers(input.accessToken) },
+      [200],
+    );
+    const { status } = (await res.json()) as { status?: string };
+    if (status === "AVAILABLE") return "AVAILABLE";
+    if (status === "PROCESSING_FAILED") return "FAILED";
+    if (status === "WAITING_UPLOAD") return "WAITING_UPLOAD";
+    return "PROCESSING";
   }
 }

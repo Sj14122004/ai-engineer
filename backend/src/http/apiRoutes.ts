@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
-import { Router } from "express";
+import { Router, type RequestHandler } from "express";
+import multer from "multer";
 import { z } from "zod";
+import { MAX_VIDEO_BYTES, detectMedia, maxBytesFor } from "../media/mediaFile";
 import type { Account, AccountRepository } from "../repositories/accounts";
-import type { Post, PostRepository } from "../repositories/posts";
+import type { NewMedia, Post, PostRepository } from "../repositories/posts";
 import { HttpError } from "./errors";
 
 const CLOCK_SKEW_MS = 60_000;
 
 const createPostSchema = z.object({
-  accountId: z.number().int().positive(),
+  // coerce: multipart form fields arrive as strings
+  accountId: z.coerce.number().int().positive(),
   content: z.string().trim().min(1, "Post content is required").max(3000, "LinkedIn allows at most 3000 characters"),
   scheduledAt: z.iso.datetime({ offset: true, message: "scheduledAt must be an ISO date-time, e.g. 2026-12-20T09:30:00Z" }),
 });
@@ -26,6 +29,7 @@ export function toPostJson(post: Post) {
     linkedinPostUrn: post.linkedinPostUrn,
     publishedAt: post.publishedAt,
     lastError: post.lastError,
+    media: post.media ?? null,
     createdAt: post.createdAt,
     updatedAt: post.updatedAt,
   };
@@ -49,6 +53,38 @@ function parseId(raw: string): number {
   return id;
 }
 
+/** Accepts one optional file in the "media" field of a multipart form. */
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_VIDEO_BYTES, files: 1, fields: 10 },
+});
+
+const acceptMedia: RequestHandler = (req, res, next) => {
+  upload.single("media")(req, res, (err: unknown) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      return next(new HttpError(413, "file_too_large", "File is too large. Photos can be up to 8 MB and videos up to 50 MB."));
+    }
+    const message = err instanceof Error ? err.message : "Upload failed";
+    next(new HttpError(400, "invalid_upload", message));
+  });
+};
+
+function readMedia(file: Express.Multer.File | undefined): NewMedia | null {
+  if (!file) return null;
+  const detected = detectMedia(file.buffer);
+  if (!detected) {
+    throw new HttpError(400, "unsupported_media", "Use a JPG, PNG or GIF photo, or an MP4 video.", {
+      media: ["unsupported file type"],
+    });
+  }
+  if (file.buffer.length > maxBytesFor(detected.mediaType)) {
+    throw new HttpError(413, "file_too_large", "File is too large. Photos can be up to 8 MB and videos up to 50 MB.");
+  }
+  const fileName = (file.originalname || "upload").replace(/[\\/]/g, "_").slice(0, 200);
+  return { ...detected, fileName, data: file.buffer };
+}
+
 export function apiRoutes(deps: {
   accounts: AccountRepository;
   posts: PostRepository;
@@ -65,8 +101,8 @@ export function apiRoutes(deps: {
     res.json({ accounts: accounts.map(toAccountJson) });
   });
 
-  router.post("/api/posts", async (req, res) => {
-    const parsed = createPostSchema.safeParse(req.body);
+  router.post("/api/posts", acceptMedia, async (req, res) => {
+    const parsed = createPostSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       throw new HttpError(400, "validation_error", "Invalid post", z.flattenError(parsed.error).fieldErrors);
     }
@@ -77,6 +113,8 @@ export function apiRoutes(deps: {
         scheduledAt: ["must be in the future"],
       });
     }
+
+    const media = readMedia(req.file);
 
     const account = await deps.accounts.findById(accountId);
     if (!account) throw new HttpError(404, "account_not_found", "LinkedIn account not found");
@@ -94,9 +132,11 @@ export function apiRoutes(deps: {
     if (headerKey !== undefined && (headerKey.length === 0 || headerKey.length > 200)) {
       throw new HttpError(400, "invalid_idempotency_key", "Idempotency-Key must be 1-200 characters");
     }
+    const fileHash = media ? createHash("sha256").update(media.data).digest("hex") : "none";
     const idempotencyKey =
       headerKey ??
-      "auto:" + createHash("sha256").update(`${accountId}|${when.toISOString()}|${content}`).digest("hex");
+      "auto:" +
+        createHash("sha256").update(`${accountId}|${when.toISOString()}|${content}|${fileHash}`).digest("hex");
 
     const { post, created } = await deps.posts.create({
       accountId,
@@ -104,11 +144,15 @@ export function apiRoutes(deps: {
       scheduledAt: when,
       idempotencyKey,
       maxAttempts: deps.maxAttempts,
+      media,
     });
 
     if (!created) {
       const samePost =
-        post.accountId === accountId && post.content === content && post.scheduledAt.getTime() === when.getTime();
+        post.accountId === accountId &&
+        post.content === content &&
+        post.scheduledAt.getTime() === when.getTime() &&
+        (post.media?.sizeBytes ?? null) === (media?.data.length ?? null);
       if (!samePost) {
         throw new HttpError(409, "idempotency_conflict", "This Idempotency-Key was already used for a different post");
       }

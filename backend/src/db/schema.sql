@@ -58,9 +58,23 @@ CREATE TABLE IF NOT EXISTS post_attempts (
   UNIQUE (post_id, attempt_number)
 );
 
+-- An optional photo or video attached to a post. The file is kept here until the
+-- post is published (Render's disk is wiped on restart), then the bytes are cleared.
+CREATE TABLE IF NOT EXISTS post_media (
+  post_id             BIGINT      PRIMARY KEY REFERENCES scheduled_posts(id) ON DELETE CASCADE,
+  media_type          TEXT        NOT NULL CHECK (media_type IN ('image', 'video')),
+  mime_type           TEXT        NOT NULL,
+  file_name           TEXT        NOT NULL,
+  size_bytes          INTEGER     NOT NULL,
+  data                BYTEA,                  -- NULL once published
+  linkedin_asset_urn  TEXT,                   -- set after upload; retries reuse it
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Only this app's server (connecting as the table owner) may touch these tables.
 -- On Supabase this blocks the auto-generated public REST API; owners bypass RLS.
 ALTER TABLE linkedin_accounts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE oauth_states      ENABLE ROW LEVEL SECURITY;
 ALTER TABLE scheduled_posts   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE post_attempts     ENABLE ROW LEVEL SECURITY;
+ALTER TABLE post_media        ENABLE ROW LEVEL SECURITY;

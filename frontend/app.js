@@ -7,6 +7,12 @@ const STATUS_LABELS = {
   failed: "Failed",
 };
 const POLL_MS = 5000;
+const MEDIA_RULES = {
+  "image/jpeg": { kind: "photo", max: 8 * 1024 * 1024 },
+  "image/png": { kind: "photo", max: 8 * 1024 * 1024 },
+  "image/gif": { kind: "photo", max: 8 * 1024 * 1024 },
+  "video/mp4": { kind: "video", max: 50 * 1024 * 1024 },
+};
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -22,6 +28,12 @@ const els = {
   time: $("scheduled-at"),
   timeError: $("time-error"),
   tz: $("tz"),
+  media: $("media"),
+  mediaPreview: $("media-preview"),
+  mediaPreviewBox: $("media-preview-box"),
+  mediaName: $("media-name"),
+  mediaRemove: $("media-remove"),
+  mediaError: $("media-error"),
   submit: $("submit-btn"),
   refresh: $("refresh-btn"),
   list: $("post-list"),
@@ -37,6 +49,8 @@ const state = {
   // so a double click or a retry after a network error can't create two posts.
   idempotencyKey: newKey(),
   submitting: false,
+  mediaFile: null,
+  mediaUrl: null,
 };
 
 /* ---------- helpers ---------- */
@@ -79,12 +93,19 @@ function toLocalInputValue(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+function formatSize(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 async function api(path, options = {}) {
   let res;
+  // FormData sets its own multipart Content-Type; JSON bodies need ours.
+  const isForm = options.body instanceof FormData;
   try {
     res = await fetch(path, {
       ...options,
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      headers: { ...(isForm ? {} : { "Content-Type": "application/json" }), ...(options.headers || {}) },
     });
   } catch {
     const err = new Error("Can't reach the server. Check your connection and try again.");
@@ -158,7 +179,7 @@ function renderAccounts() {
 
   const canPost = usable.length > 0;
   els.connectHint.hidden = canPost;
-  for (const input of [els.content, els.time, els.account]) input.disabled = !canPost;
+  for (const input of [els.content, els.time, els.account, els.media]) input.disabled = !canPost;
   els.submit.disabled = !canPost || state.submitting;
 }
 
@@ -217,6 +238,16 @@ function renderPost(post) {
     ]),
     el("p", { className: "post-text", text: post.content }),
   );
+
+  if (post.media) {
+    const kind = post.media.mediaType === "video" ? "Video" : "Photo";
+    item.append(
+      el("p", {
+        className: "post-media",
+        text: `${kind}: ${post.media.fileName} (${formatSize(post.media.sizeBytes)})`,
+      }),
+    );
+  }
 
   if (post.lastError && (post.status === "failed" || post.status === "scheduled")) {
     const prefix = post.status === "failed" ? "" : "Last attempt: ";
@@ -281,6 +312,53 @@ async function loadPosts({ quiet = false } = {}) {
   }
 }
 
+/* ---------- photo / video ---------- */
+
+function clearMedia() {
+  if (state.mediaUrl) URL.revokeObjectURL(state.mediaUrl);
+  state.mediaFile = null;
+  state.mediaUrl = null;
+  els.media.value = "";
+  els.mediaPreviewBox.replaceChildren();
+  els.mediaPreview.hidden = true;
+}
+
+function onMediaChange() {
+  state.idempotencyKey = newKey();
+  setFieldError(els.media, els.mediaError, "");
+  const file = els.media.files[0];
+  if (!file) {
+    clearMedia();
+    return;
+  }
+  const rule = MEDIA_RULES[file.type];
+  if (!rule) {
+    clearMedia();
+    setFieldError(els.media, els.mediaError, "Use a JPG, PNG or GIF photo, or an MP4 video.");
+    return;
+  }
+  if (file.size > rule.max) {
+    clearMedia();
+    setFieldError(
+      els.media,
+      els.mediaError,
+      `This ${rule.kind} is ${formatSize(file.size)}. The limit is ${formatSize(rule.max)}.`,
+    );
+    return;
+  }
+
+  if (state.mediaUrl) URL.revokeObjectURL(state.mediaUrl);
+  state.mediaFile = file;
+  state.mediaUrl = URL.createObjectURL(file);
+  const preview =
+    rule.kind === "video"
+      ? el("video", { src: state.mediaUrl, controls: true, muted: true, preload: "metadata" })
+      : el("img", { src: state.mediaUrl, alt: "Preview of the photo to post" });
+  els.mediaPreviewBox.replaceChildren(preview);
+  els.mediaName.textContent = `${file.name} (${formatSize(file.size)})`;
+  els.mediaPreview.hidden = false;
+}
+
 /* ---------- form ---------- */
 
 function updateCharCount() {
@@ -323,7 +401,7 @@ function validate() {
 function setSubmitting(on) {
   state.submitting = on;
   els.submit.disabled = on || usableAccounts().length === 0;
-  els.submit.textContent = on ? "Scheduling…" : "Schedule post";
+  els.submit.textContent = on ? (state.mediaFile ? "Uploading…" : "Scheduling…") : "Schedule post";
 }
 
 async function onSubmit(event) {
@@ -335,14 +413,16 @@ async function onSubmit(event) {
 
   setSubmitting(true);
   try {
+    const form = new FormData();
+    form.append("accountId", els.account.value);
+    form.append("content", values.content);
+    form.append("scheduledAt", values.when.toISOString());
+    if (state.mediaFile) form.append("media", state.mediaFile);
+
     const { body } = await api("/api/posts", {
       method: "POST",
       headers: { "Idempotency-Key": state.idempotencyKey },
-      body: JSON.stringify({
-        accountId: Number(els.account.value),
-        content: values.content,
-        scheduledAt: values.when.toISOString(),
-      }),
+      body: form,
     });
     showNotice(
       body.duplicate
@@ -351,6 +431,7 @@ async function onSubmit(event) {
     );
     els.content.value = "";
     els.time.value = "";
+    clearMedia();
     updateCharCount();
     resetTimeInput();
     state.idempotencyKey = newKey();
@@ -359,6 +440,7 @@ async function onSubmit(event) {
     if (err.details) {
       setFieldError(els.content, els.contentError, err.details.content?.[0] || "");
       setFieldError(els.time, els.timeError, err.details.scheduledAt?.[0] || "");
+      if (err.details.media) setFieldError(els.media, els.mediaError, err.message);
     }
     showNotice(err.message, { error: true });
     // Keep the same key: retrying the same post must not create a second one.
@@ -396,6 +478,12 @@ function init() {
   });
   els.time.addEventListener("input", () => {
     state.idempotencyKey = newKey();
+  });
+  els.media.addEventListener("change", onMediaChange);
+  els.mediaRemove.addEventListener("click", () => {
+    clearMedia();
+    state.idempotencyKey = newKey();
+    els.media.focus();
   });
   els.account.addEventListener("change", () => {
     state.idempotencyKey = newKey();

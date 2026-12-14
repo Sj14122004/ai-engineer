@@ -99,3 +99,77 @@ describe("parseRetryAfter", () => {
     expect(parseRetryAfter("soon")).toBeUndefined();
   });
 });
+
+describe("HttpLinkedInClient media uploads", () => {
+  const routes = (handlers: Record<string, (init: RequestInit) => Response>) => {
+    const calls: { url: string; init: RequestInit }[] = [];
+    const fetchFn = vi.fn(async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      const key = Object.keys(handlers).find((k) => url.includes(k));
+      if (!key) throw new Error(`unexpected request ${url}`);
+      return handlers[key](init);
+    });
+    return { client: new HttpLinkedInClient({ apiVersion: "202606", timeoutMs: 1000 }, fetchFn as any), calls };
+  };
+
+  it("uploads a photo in two steps and returns its id", async () => {
+    const { client, calls } = routes({
+      "images?action=initializeUpload": () =>
+        Response.json({ value: { uploadUrl: "https://upload.example/img", image: "urn:li:image:1" } }),
+      "upload.example/img": () => new Response(null, { status: 201 }),
+    });
+    const urn = await client.uploadImage({ accessToken: "tok", memberId: "abc123", data: Buffer.from("png") });
+
+    expect(urn).toBe("urn:li:image:1");
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({ initializeUploadRequest: { owner: "urn:li:person:abc123" } });
+    expect(calls[1].init.method).toBe("PUT");
+  });
+
+  it("uploads a video in parts and finalizes with their ETags", async () => {
+    const data = Buffer.from("0123456789");
+    const { client, calls } = routes({
+      "videos?action=initializeUpload": () =>
+        Response.json({
+          value: {
+            video: "urn:li:video:9",
+            uploadToken: "tkn",
+            uploadInstructions: [
+              { uploadUrl: "https://upload.example/p1", firstByte: 0, lastByte: 5 },
+              { uploadUrl: "https://upload.example/p2", firstByte: 6, lastByte: 9 },
+            ],
+          },
+        }),
+      "upload.example/p1": () => new Response(null, { status: 200, headers: { etag: "e1" } }),
+      "upload.example/p2": () => new Response(null, { status: 200, headers: { etag: "e2" } }),
+      "videos?action=finalizeUpload": () => new Response(null, { status: 200 }),
+    });
+
+    expect(await client.uploadVideo({ accessToken: "tok", memberId: "abc123", data })).toBe("urn:li:video:9");
+    expect(Buffer.from(calls[1].init.body as Uint8Array).toString()).toBe("012345");
+    expect(Buffer.from(calls[2].init.body as Uint8Array).toString()).toBe("6789");
+    expect(JSON.parse(calls[3].init.body as string)).toEqual({
+      finalizeUploadRequest: { video: "urn:li:video:9", uploadToken: "tkn", uploadedPartIds: ["e1", "e2"] },
+    });
+  });
+
+  it("reads processing status", async () => {
+    const { client, calls } = routes({ "/rest/videos/": () => Response.json({ status: "PROCESSING_FAILED" }) });
+    expect(await client.getMediaStatus({ accessToken: "tok", urn: "urn:li:video:9" })).toBe("FAILED");
+    expect(calls[0].url).toContain(encodeURIComponent("urn:li:video:9"));
+  });
+
+  it("attaches media to the post", async () => {
+    const { client, calls } = routes({
+      "/rest/posts": () => new Response(null, { status: 201, headers: { "x-restli-id": "urn:li:share:5" } }),
+    });
+    await client.createPost({ accessToken: "tok", memberId: "abc123", text: "hi", mediaUrn: "urn:li:image:1" });
+    expect(JSON.parse(calls[0].init.body as string).content).toEqual({ media: { id: "urn:li:image:1" } });
+  });
+
+  it("classifies upload errors like other LinkedIn errors", async () => {
+    const { client } = routes({ "images?action=initializeUpload": () => new Response("", { status: 503 }) });
+    const err = await errorFrom(client.uploadImage({ accessToken: "t", memberId: "m", data: Buffer.from("x") }));
+    expect(err.kind).toBe("retryable");
+    expect(err.message).toContain("Start photo upload");
+  });
+});

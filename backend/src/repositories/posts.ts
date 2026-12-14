@@ -1,7 +1,16 @@
+import type { MediaType } from "../media/mediaFile";
 import type { Queryable } from "./types";
 
 export const POST_STATUSES = ["scheduled", "processing", "published", "failed"] as const;
 export type PostStatus = (typeof POST_STATUSES)[number];
+
+/** Details of an attached photo/video (never the file itself). */
+export interface MediaInfo {
+  mediaType: MediaType;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+}
 
 export interface Post {
   id: number;
@@ -19,6 +28,8 @@ export interface Post {
   lastError: string | null;
   createdAt: Date;
   updatedAt: Date;
+  /** Filled by create/list/findById. The worker reads the file through MediaRepository. */
+  media?: MediaInfo | null;
 }
 
 export interface PostAttempt {
@@ -47,7 +58,25 @@ function toPost(row: any): Post {
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    media: row.m_media_type
+      ? {
+          mediaType: row.m_media_type,
+          mimeType: row.m_mime_type,
+          fileName: row.m_file_name,
+          sizeBytes: row.m_size_bytes,
+        }
+      : null,
   };
+}
+
+const MEDIA_COLUMNS = `m.media_type AS m_media_type, m.mime_type AS m_mime_type,
+  m.file_name AS m_file_name, m.size_bytes AS m_size_bytes`;
+
+export interface NewMedia {
+  mediaType: MediaType;
+  mimeType: string;
+  fileName: string;
+  data: Buffer;
 }
 
 /** The status changes the worker makes. Each one only applies to a post it holds ("processing"). */
@@ -78,19 +107,43 @@ export class PostRepository implements PostStateStore {
     scheduledAt: Date;
     idempotencyKey: string;
     maxAttempts: number;
+    media?: NewMedia | null;
   }): Promise<{ post: Post; created: boolean }> {
+    const m = input.media ?? null;
+    // One statement, so a post is never saved without its file (or the reverse).
     const inserted = await this.db.query(
-      `INSERT INTO scheduled_posts
-         (account_id, content, scheduled_at, idempotency_key, max_attempts, next_attempt_at)
-       VALUES ($1, $2, $3, $4, $5, $3)
-       ON CONFLICT (idempotency_key) DO NOTHING
-       RETURNING *`,
-      [input.accountId, input.content, input.scheduledAt, input.idempotencyKey, input.maxAttempts],
+      `WITH p AS (
+         INSERT INTO scheduled_posts
+           (account_id, content, scheduled_at, idempotency_key, max_attempts, next_attempt_at)
+         VALUES ($1, $2, $3, $4, $5, $3)
+         ON CONFLICT (idempotency_key) DO NOTHING
+         RETURNING *
+       ), m AS (
+         INSERT INTO post_media (post_id, media_type, mime_type, file_name, size_bytes, data)
+         SELECT p.id, $6::text, $7::text, $8::text, $9::integer, $10::bytea FROM p
+          WHERE $6::text IS NOT NULL
+         RETURNING *
+       )
+       SELECT p.*, ${MEDIA_COLUMNS} FROM p LEFT JOIN m ON m.post_id = p.id`,
+      [
+        input.accountId,
+        input.content,
+        input.scheduledAt,
+        input.idempotencyKey,
+        input.maxAttempts,
+        m?.mediaType ?? null,
+        m?.mimeType ?? null,
+        m?.fileName ?? null,
+        m?.data.length ?? null,
+        m?.data ?? null,
+      ],
     );
     if (inserted.rows[0]) return { post: toPost(inserted.rows[0]), created: true };
 
     const existing = await this.db.query(
-      `SELECT * FROM scheduled_posts WHERE idempotency_key = $1`,
+      `SELECT p.*, ${MEDIA_COLUMNS}
+         FROM scheduled_posts p LEFT JOIN post_media m ON m.post_id = p.id
+        WHERE p.idempotency_key = $1`,
       [input.idempotencyKey],
     );
     return { post: toPost(existing.rows[0]), created: false };
@@ -98,13 +151,20 @@ export class PostRepository implements PostStateStore {
 
   async list(): Promise<Post[]> {
     const { rows } = await this.db.query(
-      `SELECT * FROM scheduled_posts ORDER BY scheduled_at DESC, id DESC LIMIT 200`,
+      `SELECT p.*, ${MEDIA_COLUMNS}
+         FROM scheduled_posts p LEFT JOIN post_media m ON m.post_id = p.id
+        ORDER BY p.scheduled_at DESC, p.id DESC LIMIT 200`,
     );
     return rows.map(toPost);
   }
 
   async findById(id: number): Promise<Post | null> {
-    const { rows } = await this.db.query(`SELECT * FROM scheduled_posts WHERE id = $1`, [id]);
+    const { rows } = await this.db.query(
+      `SELECT p.*, ${MEDIA_COLUMNS}
+         FROM scheduled_posts p LEFT JOIN post_media m ON m.post_id = p.id
+        WHERE p.id = $1`,
+      [id],
+    );
     return rows[0] ? toPost(rows[0]) : null;
   }
 

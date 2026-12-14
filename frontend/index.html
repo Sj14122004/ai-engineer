@@ -46,6 +46,21 @@
         </div>
 
         <div class="field">
+          <label for="media">Photo or video <span class="muted optional">(optional)</span></label>
+          <input id="media" name="media" type="file" accept="image/jpeg,image/png,image/gif,video/mp4"
+            aria-describedby="media-help media-error" />
+          <p id="media-help" class="muted small">JPG, PNG or GIF up to 8 MB, or an MP4 video up to 50 MB.</p>
+          <div id="media-preview" class="media-preview" hidden>
+            <div id="media-preview-box" class="media-preview-box"></div>
+            <div class="media-preview-info">
+              <span id="media-name"></span>
+              <button id="media-remove" type="button" class="btn btn-text">Remove</button>
+            </div>
+          </div>
+          <p id="media-error" class="field-error" hidden></p>
+        </div>
+
+        <div class="field">
           <label for="scheduled-at">Publish on</label>
           <input id="scheduled-at" name="scheduledAt" type="datetime-local" aria-describedby="time-help time-error" />
           <p id="time-help" class="muted small">Your local time (<span id="tz"></span>).</p>

@@ -10,6 +10,7 @@ import { createPool } from "../src/db/pool";
 import { migrate } from "../src/db/migrate";
 import { LinkedInOAuth } from "../src/linkedin/oauth";
 import { AccountRepository } from "../src/repositories/accounts";
+import { MediaRepository } from "../src/repositories/media";
 import { OAuthStateRepository } from "../src/repositories/oauthStates";
 import { PostRepository } from "../src/repositories/posts";
 import { TokenCipher } from "../src/security/tokenCipher";
@@ -43,12 +44,12 @@ describe.skipIf(!url)("database integration", () => {
   const inOneHour = () => new Date(Date.now() + 3_600_000).toISOString();
 
   beforeAll(async () => {
-    await pool.query(`DROP TABLE IF EXISTS post_attempts, scheduled_posts, oauth_states, linkedin_accounts CASCADE`);
+    await pool.query(`DROP TABLE IF EXISTS post_media, post_attempts, scheduled_posts, oauth_states, linkedin_accounts CASCADE`);
     await migrate(pool);
   });
 
   beforeEach(async () => {
-    await pool.query(`TRUNCATE post_attempts, scheduled_posts, oauth_states, linkedin_accounts RESTART IDENTITY CASCADE`);
+    await pool.query(`TRUNCATE post_media, post_attempts, scheduled_posts, oauth_states, linkedin_accounts RESTART IDENTITY CASCADE`);
     const account = await accounts.upsert({
       memberId: "abc123",
       displayName: "Test",
@@ -200,6 +201,76 @@ describe.skipIf(!url)("database integration", () => {
     it("rejects malformed JSON", async () => {
       const res = await request(app).post("/api/posts").set("Content-Type", "application/json").send("{bad");
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe("POST /api/posts with a photo or video", () => {
+    const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(100, 1)]);
+    const MP4 = Buffer.concat([Buffer.from("\0\0\0\x18ftypmp42", "latin1"), Buffer.alloc(100, 2)]);
+
+    it("stores the file with the post", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "Look at this chart")
+        .field("scheduledAt", inOneHour())
+        .attach("media", PNG, "chart.png");
+      expect(res.status).toBe(201);
+      expect(res.body.post.media).toEqual({ mediaType: "image", mimeType: "image/png", fileName: "chart.png", sizeBytes: PNG.length });
+
+      const media = new MediaRepository(pool);
+      const stored = await media.findForPublish(res.body.post.id);
+      expect(stored!.data!.equals(PNG)).toBe(true);
+    });
+
+    it("accepts an MP4 video", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "Demo video")
+        .field("scheduledAt", inOneHour())
+        .attach("media", MP4, "demo.mp4");
+      expect(res.status).toBe(201);
+      expect(res.body.post.media.mediaType).toBe("video");
+    });
+
+    it("rejects unsupported files, even if renamed", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "pdf")
+        .field("scheduledAt", inOneHour())
+        .attach("media", Buffer.from("%PDF-1.7 ..."), "fake.png");
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("unsupported_media");
+    });
+
+    it("rejects a photo over 8 MB", async () => {
+      const big = Buffer.concat([PNG, Buffer.alloc(8 * 1024 * 1024)]);
+      const res = await request(app)
+        .post("/api/posts")
+        .field("accountId", String(accountId))
+        .field("content", "big")
+        .field("scheduledAt", inOneHour())
+        .attach("media", big, "big.png");
+      expect(res.status).toBe(413);
+    });
+
+    it("treats the same text, time and file as a duplicate", async () => {
+      const when = inOneHour();
+      const send = () =>
+        request(app)
+          .post("/api/posts")
+          .field("accountId", String(accountId))
+          .field("content", "Same")
+          .field("scheduledAt", when)
+          .attach("media", PNG, "chart.png");
+      const first = await send();
+      const second = await send();
+      expect(second.status).toBe(200);
+      expect(second.body.post.id).toBe(first.body.post.id);
+      const { rows } = await pool.query(`SELECT count(*)::int AS n FROM post_media`);
+      expect(rows[0].n).toBe(1);
     });
   });
 

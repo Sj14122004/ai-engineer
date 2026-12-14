@@ -1,27 +1,64 @@
 import { describe, expect, it, vi } from "vitest";
+import type { MediaStatus } from "../src/linkedin/client";
 import { LinkedInApiError } from "../src/linkedin/errors";
+import type { MediaForPublish } from "../src/repositories/media";
 import { PostPublisher } from "../src/worker/publisher";
 import { fakePostStore, makeAccount, makePost, silentLogger } from "./helpers";
 
 const NOW = new Date("2026-12-14T10:00:00Z");
 
-function setup(opts: { createPost?: () => Promise<{ postUrn: string | null }>; account?: any } = {}) {
+function setup(
+  opts: {
+    createPost?: () => Promise<{ postUrn: string | null }>;
+    account?: any;
+    media?: MediaForPublish | null;
+    uploadImage?: () => Promise<string>;
+    mediaStatuses?: MediaStatus[];
+  } = {},
+) {
   const posts = fakePostStore();
-  const linkedin = { createPost: vi.fn(opts.createPost ?? (async () => ({ postUrn: "urn:li:share:1" }))) };
+  const statuses = [...(opts.mediaStatuses ?? ["AVAILABLE"])];
+  const linkedin = {
+    createPost: vi.fn(opts.createPost ?? (async () => ({ postUrn: "urn:li:share:1" }))),
+    uploadImage: vi.fn(opts.uploadImage ?? (async () => "urn:li:image:new")),
+    uploadVideo: vi.fn(async () => "urn:li:video:new"),
+    getMediaStatus: vi.fn(async (): Promise<MediaStatus> => (statuses.length > 1 ? statuses.shift()! : statuses[0])),
+  };
+  const media = {
+    findForPublish: vi.fn(async () => opts.media ?? null),
+    saveAssetUrn: vi.fn(async () => {}),
+    clearData: vi.fn(async () => {}),
+  };
   const accounts = {
     findWithToken: vi.fn(async () => ("account" in opts ? opts.account : makeAccount())),
   };
+  let clock = NOW.getTime();
   const publisher = new PostPublisher({
     posts,
     accounts,
+    media,
     linkedin,
     cipher: { decrypt: () => "plain-token" },
     retryPolicy: { baseDelayMs: 60_000, maxDelayMs: 3_600_000 },
     logger: silentLogger,
-    now: () => NOW,
+    now: () => new Date(clock),
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    mediaWaitMs: { image: 30_000, video: 90_000 },
+    mediaPollMs: 3_000,
   });
-  return { publisher, posts, linkedin };
+  return { publisher, posts, linkedin, media };
 }
+
+const photo = (overrides: Partial<MediaForPublish> = {}): MediaForPublish => ({
+  mediaType: "image",
+  mimeType: "image/png",
+  fileName: "chart.png",
+  data: Buffer.from("png-bytes"),
+  linkedinAssetUrn: null,
+  ...overrides,
+});
 
 describe("PostPublisher", () => {
   it("publishes and stores LinkedIn's post id", async () => {
@@ -141,4 +178,73 @@ describe("PostPublisher", () => {
     expect(linkedin.createPost).not.toHaveBeenCalled();
     expect(posts.markPublished).toHaveBeenCalledWith(1, "urn:li:share:existing");
   });
+
+    it("uploads the photo, attaches it, then frees the stored file", async () => {
+      const { publisher, posts, linkedin, media } = setup({ media: photo() });
+      await publisher.process(makePost());
+
+      expect(linkedin.uploadImage).toHaveBeenCalledWith({
+        accessToken: "plain-token",
+        memberId: "abc123",
+        data: Buffer.from("png-bytes"),
+      });
+      expect(media.saveAssetUrn).toHaveBeenCalledWith(1, "urn:li:image:new");
+      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrn: "urn:li:image:new" }));
+      expect(posts.markPublished).toHaveBeenCalledWith(1, "urn:li:share:1");
+      expect(media.clearData).toHaveBeenCalledWith(1);
+    });
+
+    it("uploads videos with the video API", async () => {
+      const { publisher, linkedin } = setup({
+        media: photo({ mediaType: "video", mimeType: "video/mp4", fileName: "demo.mp4" }),
+      });
+      await publisher.process(makePost());
+      expect(linkedin.uploadVideo).toHaveBeenCalled();
+      expect(linkedin.uploadImage).not.toHaveBeenCalled();
+      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrn: "urn:li:video:new" }));
+    });
+
+    it("reuses an earlier upload on retry instead of uploading again", async () => {
+      const { publisher, linkedin } = setup({ media: photo({ data: null, linkedinAssetUrn: "urn:li:image:old" }) });
+      await publisher.process(makePost({ attempts: 2 }));
+      expect(linkedin.uploadImage).not.toHaveBeenCalled();
+      expect(linkedin.createPost).toHaveBeenCalledWith(expect.objectContaining({ mediaUrn: "urn:li:image:old" }));
+    });
+
+    it("waits while LinkedIn processes the upload", async () => {
+      const { publisher, linkedin } = setup({ media: photo(), mediaStatuses: ["PROCESSING", "PROCESSING", "AVAILABLE"] });
+      await publisher.process(makePost());
+      expect(linkedin.getMediaStatus).toHaveBeenCalledTimes(3);
+      expect(linkedin.createPost).toHaveBeenCalled();
+    });
+
+    it("retries later if processing takes too long, without posting", async () => {
+      const { publisher, posts, linkedin } = setup({
+        media: photo({ mediaType: "video", mimeType: "video/mp4" }),
+        mediaStatuses: ["PROCESSING"],
+      });
+      await publisher.process(makePost());
+      expect(linkedin.createPost).not.toHaveBeenCalled();
+      expect(posts.scheduleRetry).toHaveBeenCalledWith(1, expect.any(Date), expect.stringContaining("still processing"));
+    });
+
+    it("fails if LinkedIn can't process the file", async () => {
+      const { publisher, posts, linkedin } = setup({ media: photo(), mediaStatuses: ["FAILED"] });
+      await publisher.process(makePost());
+      expect(linkedin.createPost).not.toHaveBeenCalled();
+      expect(posts.markFailed).toHaveBeenCalledWith(1, expect.stringContaining("could not process the photo"));
+    });
+
+    it("retries a timed-out upload: no post exists yet, so it can't duplicate", async () => {
+      const { publisher, posts, linkedin } = setup({
+        media: photo(),
+        uploadImage: async () => {
+          throw new LinkedInApiError("Upload photo: Timed out", "ambiguous");
+        },
+      });
+      await publisher.process(makePost());
+      expect(linkedin.createPost).not.toHaveBeenCalled();
+      expect(posts.scheduleRetry).toHaveBeenCalled();
+      expect(posts.markFailed).not.toHaveBeenCalled();
+    });
 });

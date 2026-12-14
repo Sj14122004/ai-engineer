@@ -5,6 +5,7 @@ import { HttpLinkedInClient } from "./linkedin/client";
 import { LinkedInOAuth } from "./linkedin/oauth";
 import { createLogger, type Logger } from "./logger";
 import { AccountRepository } from "./repositories/accounts";
+import { MediaRepository } from "./repositories/media";
 import { OAuthStateRepository } from "./repositories/oauthStates";
 import { PostRepository } from "./repositories/posts";
 import { TokenCipher } from "./security/tokenCipher";
@@ -21,6 +22,7 @@ export function buildContainer(config: Config) {
   const accounts = new AccountRepository(pool);
   const posts = new PostRepository(pool);
   const oauthStates = new OAuthStateRepository(pool);
+  const media = new MediaRepository(pool);
 
   const oauth = new LinkedInOAuth({
     clientId: config.LINKEDIN_CLIENT_ID,
@@ -36,6 +38,7 @@ export function buildContainer(config: Config) {
   const publisher = new PostPublisher({
     posts,
     accounts,
+    media,
     cipher,
     linkedin,
     logger,
