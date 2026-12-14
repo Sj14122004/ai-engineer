@@ -1,0 +1,34 @@
+# Render Blueprint: Dashboard -> New -> Blueprint -> pick this repo.
+# Database is external (Supabase); set DATABASE_URL to its Session pooler URL.
+services:
+  - type: web
+    name: linkedin-post-scheduler
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: cd backend && npm ci --include=dev && npm run build
+    startCommand: cd backend && npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_SSL
+        value: "true"
+      - key: TOKEN_ENCRYPTION_KEY
+        generateValue: true # random 256-bit, base64
+      - key: LINKEDIN_CLIENT_ID
+        sync: false
+      - key: LINKEDIN_CLIENT_SECRET
+        sync: false
+      - key: LINKEDIN_REDIRECT_URI
+        sync: false # https://<your-app>.onrender.com/auth/linkedin/callback
+      - key: LINKEDIN_SCOPES
+        value: openid profile w_member_social
+      - key: LINKEDIN_API_VERSION
+        value: "202606"
+      - key: WORKER_ENABLED
+        value: "true"
+      - key: LOG_LEVEL
+        value: info

@@ -1,0 +1,268 @@
+/**
+ * Integration tests against a real PostgreSQL database.
+ * Set TEST_DATABASE_URL (a throwaway database: its tables are dropped!) to run them.
+ */
+import "dotenv/config";
+import request from "supertest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createApp } from "../src/app";
+import { createPool } from "../src/db/pool";
+import { migrate } from "../src/db/migrate";
+import { LinkedInOAuth } from "../src/linkedin/oauth";
+import { AccountRepository } from "../src/repositories/accounts";
+import { OAuthStateRepository } from "../src/repositories/oauthStates";
+import { PostRepository } from "../src/repositories/posts";
+import { TokenCipher } from "../src/security/tokenCipher";
+import { TEST_KEY, silentLogger } from "./helpers";
+
+const url = process.env.TEST_DATABASE_URL;
+
+describe.skipIf(!url)("database integration", () => {
+  const pool = createPool(url ?? "");
+  const accounts = new AccountRepository(pool);
+  const posts = new PostRepository(pool);
+  const oauthStates = new OAuthStateRepository(pool);
+  const cipher = new TokenCipher(TEST_KEY);
+
+  // LinkedIn's OAuth endpoints, faked.
+  const fakeFetch = async (input: string | URL | Request) => {
+    const u = String(input);
+    if (u.includes("/oauth/v2/accessToken")) {
+      return Response.json({ access_token: "real-access-token", expires_in: 5_184_000, scope: "openid,profile,w_member_social" });
+    }
+    if (u.includes("/v2/userinfo")) return Response.json({ sub: "member-42", name: "Ada Lovelace" });
+    return new Response("not found", { status: 404 });
+  };
+  const oauth = new LinkedInOAuth(
+    { clientId: "cid", clientSecret: "secret", redirectUri: "http://localhost:3000/auth/linkedin/callback", scopes: "openid profile w_member_social" },
+    fakeFetch as typeof fetch,
+  );
+  const app = createApp({ accounts, posts, oauthStates, oauth, cipher, logger: silentLogger, maxAttempts: 5 });
+
+  let accountId: number;
+  const inOneHour = () => new Date(Date.now() + 3_600_000).toISOString();
+
+  beforeAll(async () => {
+    await pool.query(`DROP TABLE IF EXISTS post_attempts, scheduled_posts, oauth_states, linkedin_accounts CASCADE`);
+    await migrate(pool);
+  });
+
+  beforeEach(async () => {
+    await pool.query(`TRUNCATE post_attempts, scheduled_posts, oauth_states, linkedin_accounts RESTART IDENTITY CASCADE`);
+    const account = await accounts.upsert({
+      memberId: "abc123",
+      displayName: "Test",
+      accessTokenEncrypted: cipher.encrypt("tok"),
+      tokenExpiresAt: new Date(Date.now() + 30 * 86_400_000),
+      scopes: "w_member_social",
+    });
+    accountId = account.id;
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  async function insertDuePost(key: string) {
+    const { post } = await posts.create({
+      accountId,
+      content: `post ${key}`,
+      scheduledAt: new Date(Date.now() - 1000),
+      idempotencyKey: key,
+      maxAttempts: 5,
+    });
+    return post;
+  }
+
+  describe("PostRepository", () => {
+    it("returns the existing post for a repeated idempotency key", async () => {
+      const a = await posts.create({ accountId, content: "x", scheduledAt: new Date(), idempotencyKey: "k", maxAttempts: 5 });
+      const b = await posts.create({ accountId, content: "x", scheduledAt: new Date(), idempotencyKey: "k", maxAttempts: 5 });
+      expect(a.created).toBe(true);
+      expect(b.created).toBe(false);
+      expect(b.post.id).toBe(a.post.id);
+    });
+
+    it("never lets two workers claim the same post", async () => {
+      for (let i = 0; i < 5; i++) await insertDuePost(`k${i}`);
+      const claims = await Promise.all(Array.from({ length: 20 }, () => posts.claimNextDue()));
+      const ids = claims.filter(Boolean).map((p) => p!.id);
+      expect(ids).toHaveLength(5);
+      expect(new Set(ids).size).toBe(5);
+      expect(claims.filter(Boolean).every((p) => p!.status === "processing" && p!.attempts === 1)).toBe(true);
+    });
+
+    it("does not claim posts that are not due yet", async () => {
+      await posts.create({ accountId, content: "later", scheduledAt: new Date(Date.now() + 60_000), idempotencyKey: "later", maxAttempts: 5 });
+      expect(await posts.claimNextDue()).toBeNull();
+    });
+
+    it("only changes status of a post the worker holds", async () => {
+      const post = await insertDuePost("a");
+      // still "scheduled", not claimed:
+      expect(await posts.markPublished(post.id, "urn:li:share:1")).toBe(false);
+      await posts.claimNextDue();
+      expect(await posts.markPublished(post.id, "urn:li:share:1")).toBe(true);
+      // already published: a second publish result is ignored
+      expect(await posts.markFailed(post.id, "late error")).toBe(false);
+      expect((await posts.findById(post.id))!.status).toBe("published");
+    });
+
+    it("puts a retried post back in the queue for later", async () => {
+      const post = await insertDuePost("r");
+      await posts.claimNextDue();
+      await posts.scheduleRetry(post.id, new Date(Date.now() + 60_000), "503");
+      const after = (await posts.findById(post.id))!;
+      expect(after.status).toBe("scheduled");
+      expect(after.lastError).toBe("503");
+      expect(await posts.claimNextDue()).toBeNull(); // not due for another minute
+    });
+
+    it("fails posts stuck in processing instead of retrying them", async () => {
+      const post = await insertDuePost("s");
+      await posts.claimNextDue();
+      await pool.query(`UPDATE scheduled_posts SET locked_at = now() - interval '1 hour' WHERE id = $1`, [post.id]);
+      const stuck = await posts.failStuck(600_000, "interrupted");
+      expect(stuck.map((p) => p.id)).toEqual([post.id]);
+      expect((await posts.findById(post.id))!.status).toBe("failed");
+    });
+
+    it("rejects the same LinkedIn post id on two posts", async () => {
+      const a = await insertDuePost("u1");
+      const b = await insertDuePost("u2");
+      await posts.claimNextDue();
+      await posts.claimNextDue();
+      await posts.markPublished(a.id, "urn:li:share:same");
+      await expect(posts.markPublished(b.id, "urn:li:share:same")).rejects.toThrow();
+    });
+  });
+
+  describe("POST /api/posts", () => {
+    it("schedules a post", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .send({ accountId, content: "Shipping today!", scheduledAt: inOneHour() });
+      expect(res.status).toBe(201);
+      expect(res.body.post).toMatchObject({ status: "scheduled", content: "Shipping today!", attempts: 0 });
+    });
+
+    it("returns the same post when the form is submitted twice", async () => {
+      const body = { accountId, content: "Once only", scheduledAt: inOneHour() };
+      const first = await request(app).post("/api/posts").send(body);
+      const second = await request(app).post("/api/posts").send(body);
+      expect(second.status).toBe(200);
+      expect(second.body.duplicate).toBe(true);
+      expect(second.body.post.id).toBe(first.body.post.id);
+    });
+
+    it("honours an Idempotency-Key header", async () => {
+      const when = inOneHour();
+      const first = await request(app).post("/api/posts").set("Idempotency-Key", "abc").send({ accountId, content: "A", scheduledAt: when });
+      const again = await request(app).post("/api/posts").set("Idempotency-Key", "abc").send({ accountId, content: "A", scheduledAt: when });
+      const clash = await request(app).post("/api/posts").set("Idempotency-Key", "abc").send({ accountId, content: "B", scheduledAt: when });
+      expect(first.status).toBe(201);
+      expect(again.body.post.id).toBe(first.body.post.id);
+      expect(clash.status).toBe(409);
+    });
+
+    it("validates input", async () => {
+      const res = await request(app).post("/api/posts").send({ accountId, content: "  ", scheduledAt: "tomorrow" });
+      expect(res.status).toBe(400);
+      expect(res.body.error.details).toHaveProperty("content");
+      expect(res.body.error.details).toHaveProperty("scheduledAt");
+    });
+
+    it("rejects a time in the past", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .send({ accountId, content: "late", scheduledAt: new Date(Date.now() - 3_600_000).toISOString() });
+      expect(res.status).toBe(400);
+    });
+
+    it("rejects content over 3000 characters", async () => {
+      const res = await request(app).post("/api/posts").send({ accountId, content: "x".repeat(3001), scheduledAt: inOneHour() });
+      expect(res.status).toBe(400);
+    });
+
+    it("rejects an unknown account", async () => {
+      const res = await request(app).post("/api/posts").send({ accountId: 9999, content: "hi", scheduledAt: inOneHour() });
+      expect(res.status).toBe(404);
+    });
+
+    it("rejects a time after the token expires", async () => {
+      const res = await request(app)
+        .post("/api/posts")
+        .send({ accountId, content: "far", scheduledAt: new Date(Date.now() + 90 * 86_400_000).toISOString() });
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe("token_expires_first");
+    });
+
+    it("rejects malformed JSON", async () => {
+      const res = await request(app).post("/api/posts").set("Content-Type", "application/json").send("{bad");
+      expect(res.status).toBe(400);
+    });
+  });
+
+  describe("reading data", () => {
+    it("lists accounts without exposing tokens", async () => {
+      const res = await request(app).get("/api/accounts");
+      expect(res.status).toBe(200);
+      expect(res.body.accounts[0]).toMatchObject({ id: accountId, memberId: "abc123", tokenExpired: false });
+      expect(JSON.stringify(res.body)).not.toMatch(/token_encrypted|accessToken|v1:/);
+    });
+
+    it("returns a post with its attempt history", async () => {
+      const post = await insertDuePost("h");
+      await posts.claimNextDue();
+      await posts.recordAttempt({ postId: post.id, attemptNumber: 1, startedAt: new Date(), outcome: "retry", httpStatus: 503, errorMessage: "busy" });
+      const res = await request(app).get(`/api/posts/${post.id}`);
+      expect(res.status).toBe(200);
+      expect(res.body.attempts).toEqual([expect.objectContaining({ attemptNumber: 1, outcome: "retry", httpStatus: 503 })]);
+    });
+
+    it("404s for a missing post and 400s for a bad id", async () => {
+      expect((await request(app).get("/api/posts/12345")).status).toBe(404);
+      expect((await request(app).get("/api/posts/abc")).status).toBe(400);
+    });
+  });
+
+  describe("LinkedIn OAuth", () => {
+    it("redirects to LinkedIn with a one-time state", async () => {
+      const res = await request(app).get("/auth/linkedin");
+      expect(res.status).toBe(302);
+      const location = new URL(res.headers.location);
+      expect(location.origin).toBe("https://www.linkedin.com");
+      expect(location.searchParams.get("scope")).toBe("openid profile w_member_social");
+      const { rows } = await pool.query(`SELECT state FROM oauth_states`);
+      expect(rows[0].state).toBe(location.searchParams.get("state"));
+    });
+
+    it("stores the token encrypted after the callback", async () => {
+      const start = await request(app).get("/auth/linkedin");
+      const state = new URL(start.headers.location).searchParams.get("state")!;
+      const res = await request(app).get(`/auth/linkedin/callback?code=abc&state=${state}`);
+
+      expect(res.status).toBe(302);
+      expect(res.headers.location).toMatch(/^\/\?connected=\d+$/);
+      const { rows } = await pool.query(`SELECT * FROM linkedin_accounts WHERE linkedin_member_id = 'member-42'`);
+      expect(rows[0].display_name).toBe("Ada Lovelace");
+      expect(rows[0].access_token_encrypted).not.toContain("real-access-token");
+      expect(cipher.decrypt(rows[0].access_token_encrypted)).toBe("real-access-token");
+    });
+
+    it("rejects an unknown or reused state", async () => {
+      const start = await request(app).get("/auth/linkedin");
+      const state = new URL(start.headers.location).searchParams.get("state")!;
+      await request(app).get(`/auth/linkedin/callback?code=abc&state=${state}`);
+      const reused = await request(app).get(`/auth/linkedin/callback?code=abc&state=${state}`);
+      expect(reused.headers.location).toContain("oauth_error");
+      const forged = await request(app).get(`/auth/linkedin/callback?code=abc&state=forged`);
+      expect(forged.headers.location).toContain("oauth_error");
+    });
+
+    it("handles the user cancelling on LinkedIn", async () => {
+      const res = await request(app).get(`/auth/linkedin/callback?error=user_cancelled_login&error_description=The+user+cancelled`);
+      expect(res.headers.location).toContain("oauth_error=The+user+cancelled");
+    });
+  });
+});
